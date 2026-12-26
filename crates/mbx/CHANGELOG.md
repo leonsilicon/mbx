@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.1](https://github.com/jdx/mr-boxington/compare/v2.6.0...v2.6.1) - 2026-12-26
+
+### Fixed
+
+- *(cache)* reuse a Linux program's incremental state in another checkout ([#1391](https://github.com/jdx/mr-boxington/pull/1391))
+- *(cache)* keep macOS programs incremental when target is managed ([#1390](https://github.com/jdx/mr-boxington/pull/1390))
+- *(cli)* keep Windows exit codes above 255 from reading as success ([#1387](https://github.com/jdx/mr-boxington/pull/1387))
+
 ## [2.6.0](https://github.com/jdx/mr-boxington/compare/v2.5.1...v2.6.0) - 2026-12-25
 
 ### Added
