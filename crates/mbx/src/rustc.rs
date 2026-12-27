@@ -1227,7 +1227,8 @@ fn compile_cached(
         retry
             .args(cargo_arguments)
             .current_dir(&working_dir)
-            .env("OUT_DIR", original);
+            .env("OUT_DIR", original)
+            .envs(crate::out_dir::repointed());
         if let Some(permit) = &permit {
             permit.mark_held(&mut retry);
         }

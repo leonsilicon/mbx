@@ -144,6 +144,144 @@ fn identical_trees_at_different_paths_share_one_stable_directory() {
 }
 
 #[test]
+fn a_generated_source_that_names_its_own_tree_shares_one_stable_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("out-dirs");
+    // Different lengths, and beside `out` a file whose path starts the same.
+    let trees = ["a/target/build/x/out", "longer-b/target/build/x/out"].map(|name| {
+        let out = directory.path().join(name);
+        let source = format!("vec![\"{0}/assembler.rs\", \"{0}\"] // é\n", out.display());
+        write_tree(
+            &out,
+            &[("files.rs", source.as_bytes()), ("assembler.rs", b"// x\n")],
+        );
+        out
+    });
+
+    let stable = stabilize(&trees[0], &root).unwrap().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(stable.join("files.rs")).unwrap(),
+        format!(
+            "vec![\"{0}/assembler.rs\", \"{0}\"] // é\n",
+            stable.display()
+        ),
+        "the copy names the copy"
+    );
+    // Once to publish it, once to validate what is there, from either tree.
+    for tree in [&trees[1], &trees[0], &trees[1]] {
+        assert_eq!(stabilize(tree, &root).unwrap().as_ref(), Some(&stable));
+    }
+    for tree in &trees {
+        assert!(
+            std::fs::read_to_string(tree.join("files.rs"))
+                .unwrap()
+                .contains(&*tree.to_string_lossy()),
+            "Cargo's own tree is left alone"
+        );
+    }
+    release_all_under(&root);
+}
+
+#[test]
+fn only_a_generated_source_that_names_its_own_tree_is_rewritten() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("out-dirs");
+    let out = directory.path().join("target/build/x/out");
+    let path = out.display();
+    let sibling = format!("\"{path}put\" \"{path}-2/a\" \"{path}.d\"");
+    let data = format!("{path}/a");
+    let binary = [data.as_bytes(), b"\xff"].concat();
+    write_tree(
+        &out,
+        &[
+            ("sibling.rs", sibling.as_bytes()),
+            ("data.txt", data.as_bytes()),
+            ("binary.rs", &binary),
+        ],
+    );
+
+    let stable = stabilize(&out, &root).unwrap().unwrap();
+
+    for name in ["sibling.rs", "data.txt", "binary.rs"] {
+        assert_eq!(
+            std::fs::read(stable.join(name)).unwrap(),
+            std::fs::read(out.join(name)).unwrap(),
+            "{name}"
+        );
+    }
+    release_all_under(&root);
+}
+
+#[test]
+fn a_literal_placeholder_is_not_taken_for_the_trees_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("out-dirs");
+    let named = directory.path().join("a/out");
+    let literal = directory.path().join("b/out");
+    write_tree(
+        &named,
+        &[("x.rs", format!("\"{}\"", named.display()).as_bytes())],
+    );
+    write_tree(&literal, &[("x.rs", b"\"\xffout_dir\xff\"")]);
+
+    assert_ne!(
+        stabilize(&named, &root).unwrap(),
+        stabilize(&literal, &root).unwrap()
+    );
+    release_all_under(&root);
+}
+
+#[test]
+fn only_variables_that_name_generated_sources_follow_the_copy() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("target/build/x/out");
+    write_tree(
+        &out,
+        &[
+            ("types.rs", b""),
+            ("nested/isle.rs", b""),
+            ("install/bin/tool", b""),
+        ],
+    );
+    let sources = directory.path().join("src");
+    write_tree(
+        &sources,
+        &[(
+            "lib.rs",
+            b"env!(\"WHOLE\") env!(\"FILE\") env!(\"NESTED\") env!(\"TOOL\") env!(\"LIST\")",
+        )],
+    );
+    let nested = out.join("nested");
+    let environment = [
+        ("OUT_DIR", out.clone()),
+        ("WHOLE", out.clone()),
+        ("FILE", out.join("types.rs")),
+        ("NESTED", nested.clone()),
+        ("UNMENTIONED", out.join("types.rs")),
+        ("TOOL", out.join("install/bin/tool")),
+        ("INSTALL", out.join("install")),
+        ("LIST", format!("{}:/usr/lib", nested.display()).into()),
+        ("SIBLING", directory.path().join("target/build/x/output")),
+    ]
+    .map(|(name, value)| (name.into(), value.into_os_string()));
+
+    let stable = Path::new("/stable");
+    let repointed = variables_mentioned(&sources, variables_into(&out, environment.into_iter()))
+        .iter()
+        .map(|variable| (variable.name.clone(), variable.below(stable)))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        repointed,
+        [
+            ("WHOLE".into(), stable.to_path_buf()),
+            ("FILE".into(), stable.join("types.rs")),
+            ("NESTED".into(), stable.join("nested")),
+        ]
+    );
+}
+
+#[test]
 fn different_bytes_name_different_directories() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("out-dirs");
@@ -430,6 +568,12 @@ fn a_bypassed_compilation_gets_cargos_out_dir_back_and_holds_no_lease() {
     let digest = stable.file_name().unwrap().to_string_lossy().into_owned();
     *ORIGINAL.lock().unwrap() = Some(real.clone().into_os_string());
     unsafe { std::env::set_var("OUT_DIR", &stable) };
+    let variable = "MBX_TEST_GENERATED_BY_BUILD_SCRIPT";
+    unsafe { std::env::set_var(variable, stable.join("generated.rs")) };
+    REPOINTED
+        .lock()
+        .unwrap()
+        .push((variable.into(), real.join("generated.rs").into_os_string()));
     assert!(
         LEASES
             .lock()
@@ -445,6 +589,12 @@ fn a_bypassed_compilation_gets_cargos_out_dir_back_and_holds_no_lease() {
         Some(real.as_os_str())
     );
     assert!(ORIGINAL.lock().unwrap().is_none());
+    assert_eq!(
+        std::env::var_os(variable).as_deref(),
+        Some(real.join("generated.rs").as_os_str())
+    );
+    assert!(repointed().is_empty());
+    unsafe { std::env::remove_var(variable) };
     let _registrar = registrar(&root).unwrap();
     assert!(
         !leased(&root, &digest, true).unwrap(),
@@ -870,6 +1020,7 @@ fn measure_out_dir_validation() {
     assert!(
         describe_tree(
             &real,
+            &real,
             Path::new(""),
             &mut manifest,
             &mut files,
@@ -1144,7 +1295,7 @@ fn oversized_shared_files_are_rejected_before_content_hashing() {
         .set_len(64 * 1024 * 1024)
         .unwrap();
     assert!(
-        !same_layout(&real, &stable).unwrap(),
+        !same_layout(&real, &stable, &real, &stable).unwrap(),
         "extra paths fail metadata validation"
     );
     assert_eq!(stabilize(&real, &root).unwrap(), None);
@@ -1169,7 +1320,7 @@ fn oversized_shared_files_are_rejected_before_content_hashing() {
         .set_len(64 * 1024 * 1024)
         .unwrap();
     assert!(
-        !same_layout(&real, &stable).unwrap(),
+        !same_layout(&real, &stable, &real, &stable).unwrap(),
         "length changes fail metadata validation"
     );
     assert_eq!(stabilize(&real, &root).unwrap(), None);

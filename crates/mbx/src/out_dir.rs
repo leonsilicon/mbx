@@ -14,11 +14,19 @@
 //! directory as `OUT_DIR`. Two checkouts whose build scripts produced the same
 //! bytes then hand rustc the same string, and whatever the crate derives from
 //! it -- a constant, a length, a hash -- agrees by construction. A tree that
-//! differs, because the script wrote the checkout's path into it, gets a
-//! different digest and a different key, which is the miss it deserves.
+//! differs gets a different digest and a different key, which is the miss it
+//! deserves.
 //!
-//! The copy is only made for a crate whose own sources mention `OUT_DIR`. The
-//! test is deliberately cheap and one-sided: a crate that mentions it without
+//! A build script can also write the path of its `OUT_DIR` into a Rust file it
+//! generates. The tree is named as if that path were the same everywhere, and
+//! the copy of the file names the copy, so it means what it did.
+//!
+//! The same goes for a variable the script sets with `cargo:rustc-env` to a
+//! path in its `OUT_DIR`: the crate reads its generated sources through that
+//! variable, so it has to name the copy too.
+//!
+//! The copy is only made for a crate whose own sources mention `OUT_DIR` or
+//! such a variable. The test is deliberately cheap and one-sided: a crate that mentions it without
 //! reading it costs one copy and nothing else, since the key never sees an
 //! environment value the compilation did not read; a crate that reads it
 //! through a source the scan cannot see keeps today's checkout-specific key,
@@ -87,6 +95,10 @@ static LEASES: Mutex<std::collections::BTreeMap<PathBuf, Lease>> =
 /// the shim is not going to keep a lease on.
 static ORIGINAL: Mutex<Option<std::ffi::OsString>> = Mutex::new(None);
 
+/// The other variables that named Cargo's `OUT_DIR` and now name the stable
+/// copy, with the values Cargo gave them.
+static REPOINTED: Mutex<Vec<(std::ffi::OsString, std::ffi::OsString)>> = Mutex::new(Vec::new());
+
 /// Give this compilation a stable `OUT_DIR`, when it has one to read.
 ///
 /// On success the process environment carries the stable path, which is what
@@ -106,7 +118,8 @@ pub(crate) fn stabilize_for(source: &Path) -> Option<PathBuf> {
         return None;
     }
     let sources = source.parent()?;
-    if !sources_mention_out_dir(sources) {
+    let variables = variables_mentioned(sources, variables_into(&real, std::env::vars_os()));
+    if variables.is_empty() && !sources_mention_out_dir(sources) {
         return None;
     }
     match stabilize(&real, &root) {
@@ -115,6 +128,11 @@ pub(crate) fn stabilize_for(source: &Path) -> Option<PathBuf> {
             // rustc inherits what is set by the time it is spawned.
             *ORIGINAL.lock().unwrap() = Some(real.into_os_string());
             unsafe { std::env::set_var("OUT_DIR", &stable) };
+            let mut repointed = REPOINTED.lock().unwrap();
+            for variable in variables {
+                unsafe { std::env::set_var(&variable.name, variable.below(&stable)) };
+                repointed.push((variable.name, variable.value));
+            }
             Some(stable)
         }
         Ok(None) => None,
@@ -125,6 +143,85 @@ pub(crate) fn stabilize_for(source: &Path) -> Option<PathBuf> {
             None
         }
     }
+}
+
+/// A variable that names Cargo's `OUT_DIR` or something in it.
+struct Variable {
+    name: std::ffi::OsString,
+    value: std::ffi::OsString,
+    /// What it names, from `OUT_DIR`; empty for `OUT_DIR` itself.
+    relative: PathBuf,
+}
+
+impl Variable {
+    fn below(&self, stable: &Path) -> PathBuf {
+        // Joining an empty path would add a separator the value did not have.
+        if self.relative.as_os_str().is_empty() {
+            stable.to_path_buf()
+        } else {
+            stable.join(&self.relative)
+        }
+    }
+}
+
+/// The variables beside `OUT_DIR` that name generated Rust sources in `real`:
+/// a Rust file, or a directory that holds one.
+///
+/// Anything else a build script leaves there keeps Cargo's path. A program or a
+/// data file may be opened by that path long after the compilation, and the
+/// stable copy is only promised to compilers.
+fn variables_into(
+    real: &Path,
+    environment: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<Variable> {
+    environment
+        .filter(|(name, _)| name != "OUT_DIR")
+        .filter_map(|(name, value)| {
+            let relative = Path::new(&value).strip_prefix(real).ok()?.to_path_buf();
+            let plain = relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)));
+            (plain && holds_rust_source(Path::new(&value))).then_some(Variable {
+                name,
+                value,
+                relative,
+            })
+        })
+        .collect()
+}
+
+fn holds_rust_source(path: &Path) -> bool {
+    if path.is_dir() {
+        std::fs::read_dir(path).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| is_rust_source(&entry.path()) && entry.path().is_file())
+        })
+    } else {
+        is_rust_source(path) && path.is_file()
+    }
+}
+
+fn is_rust_source(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "rs")
+}
+
+/// Those of `variables` that a Rust source below `directory` mentions.
+fn variables_mentioned(directory: &Path, variables: Vec<Variable>) -> Vec<Variable> {
+    variables
+        .into_iter()
+        .filter(|variable| {
+            any_rust_source(directory, false, |contents| {
+                memchr::memmem::find(contents, variable.name.as_encoded_bytes()).is_some()
+            })
+        })
+        .collect()
+}
+
+/// The variables this process points at the stable copy, with the values Cargo
+/// gave them, for a compiler that is handed Cargo's `OUT_DIR` after all.
+pub(crate) fn repointed() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    REPOINTED.lock().unwrap().clone()
 }
 
 /// What a source file holds when the crate might assemble a file by a path that
@@ -262,6 +359,9 @@ pub(crate) fn restore() {
         return;
     };
     unsafe { std::env::set_var("OUT_DIR", original) };
+    for (name, value) in REPOINTED.lock().unwrap().drain(..) {
+        unsafe { std::env::set_var(name, value) };
+    }
     LEASES.lock().unwrap().clear();
 }
 
@@ -379,6 +479,7 @@ pub(crate) fn stabilize(real: &Path, root: &Path) -> Result<Option<PathBuf>> {
     let mut directories = Vec::new();
     if !describe_tree(
         real,
+        real,
         Path::new(""),
         &mut manifest,
         &mut files,
@@ -488,8 +589,9 @@ fn validate_tree(stable: &Path, real: &Path, expected: &[u8]) -> Result<bool> {
     let mut manifest = Vec::new();
     let mut files = Vec::new();
     if std::fs::symlink_metadata(stable)?.file_type().is_symlink()
-        || !same_layout(real, stable)?
+        || !same_layout(real, stable, real, stable)?
         || !describe_tree(
+            stable,
             stable,
             Path::new(""),
             &mut manifest,
@@ -513,7 +615,13 @@ fn validate_tree(stable: &Path, real: &Path, expected: &[u8]) -> Result<bool> {
 
 /// Metadata mismatches must not make us hash arbitrarily large damaged files.
 /// Compare against Cargo's tree, which was already hashed for `expected`.
-fn same_layout(real: &Path, stable: &Path) -> std::io::Result<bool> {
+/// `real_root` and `stable_root` are the trees `real` and `stable` are in.
+fn same_layout(
+    real_root: &Path,
+    stable_root: &Path,
+    real: &Path,
+    stable: &Path,
+) -> std::io::Result<bool> {
     fn entries(path: &Path, limit: usize) -> std::io::Result<Vec<std::fs::DirEntry>> {
         let mut entries = std::fs::read_dir(path)?
             .take(limit)
@@ -537,14 +645,91 @@ fn same_layout(real: &Path, stable: &Path) -> std::io::Result<bool> {
             return Ok(false);
         }
         if left.is_dir() {
-            if !same_layout(&expected.path(), &actual.path())? {
+            if !same_layout(real_root, stable_root, &expected.path(), &actual.path())? {
                 return Ok(false);
             }
-        } else if left.len() != right.len() || is_executable(&left) != is_executable(&right) {
+        } else if is_executable(&left) != is_executable(&right)
+            || (left.len() != right.len()
+                && copied_len(real_root, stable_root, &expected.path(), &left)? != right.len())
+        {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// How long the copy in `stable_root` of a file in `real_root` is.
+fn copied_len(
+    real_root: &Path,
+    stable_root: &Path,
+    file: &Path,
+    metadata: &std::fs::Metadata,
+) -> std::io::Result<u64> {
+    Ok(match read_naming(file, metadata, real_root)? {
+        Some(contents) => renamed(&contents, real_root, path_bytes(stable_root)).len() as u64,
+        None => metadata.len(),
+    })
+}
+
+fn path_bytes(path: &Path) -> &[u8] {
+    path.as_os_str().as_encoded_bytes()
+}
+
+/// The largest generated source that is searched for its tree's path.
+const NAMING_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Stands for the tree's own path in a digest. Rust sources are UTF-8, so none
+/// can hold it, and no other contents get the same digest.
+const OWN_PATH: &[u8] = b"\xffout_dir\xff";
+
+/// The contents of `file` when it is a generated Rust source that names `tree`,
+/// the directory it was generated in.
+fn read_naming(
+    file: &Path,
+    metadata: &std::fs::Metadata,
+    tree: &Path,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let searched = is_rust_source(file)
+        && !is_executable(metadata)
+        && metadata.len() <= NAMING_LIMIT
+        // A string literal would hold these escaped, or not at all.
+        && !path_bytes(tree)
+            .iter()
+            .any(|byte| matches!(byte, b'\\' | b'"'));
+    if !searched {
+        return Ok(None);
+    }
+    let contents = std::fs::read(file)?;
+    let names = std::str::from_utf8(&contents).is_ok() && !mentions(&contents, tree).is_empty();
+    Ok(names.then_some(contents))
+}
+
+/// Where `contents` names `tree` or something in it, and not a sibling whose
+/// name only starts the same, such as Cargo's `output` beside `out`.
+fn mentions(contents: &[u8], tree: &Path) -> Vec<usize> {
+    let tree = path_bytes(tree);
+    memchr::memmem::find_iter(contents, tree)
+        .filter(|start| {
+            contents.get(start + tree.len()).is_none_or(|next| {
+                !(next.is_ascii_alphanumeric()
+                    || matches!(next, b'_' | b'-' | b'.')
+                    || !next.is_ascii())
+            })
+        })
+        .collect()
+}
+
+/// `contents` with every mention of `tree` replaced by `name`.
+fn renamed(contents: &[u8], tree: &Path, name: &[u8]) -> Vec<u8> {
+    let mut text = Vec::with_capacity(contents.len());
+    let mut copied = 0;
+    for start in mentions(contents, tree) {
+        text.extend_from_slice(&contents[copied..start]);
+        text.extend_from_slice(name);
+        copied = start + path_bytes(tree).len();
+    }
+    text.extend_from_slice(&contents[copied..]);
+    text
 }
 
 fn open_identity(path: &Path) -> std::io::Result<std::fs::File> {
@@ -653,8 +838,13 @@ fn leased(root: &Path, digest: &str, prune: bool) -> std::io::Result<bool> {
 /// Describe a tree in an order and form that two copies of the same bytes
 /// share: relative paths with `/` separators, the executable bit, and each
 /// file's content digest. Returns `false` for a tree that cannot be copied.
+///
+/// `own` is the path the tree's files know it by, which is not `root` while a
+/// copy is staged. A generated Rust source that names it is described without
+/// it, and marked as such.
 fn describe_tree(
     root: &Path,
+    own: &Path,
     relative: &Path,
     manifest: &mut Vec<u8>,
     files: &mut Vec<(PathBuf, bool)>,
@@ -688,13 +878,22 @@ fn describe_tree(
             manifest.extend_from_slice(spelled.as_bytes());
             manifest.push(b'\n');
             directories.push(path.clone());
-            if !describe_tree(root, &path, manifest, files, directories)? {
+            if !describe_tree(root, own, &path, manifest, files, directories)? {
                 return Ok(false);
             }
         } else if metadata.is_file() {
             let executable = is_executable(&metadata);
-            let digest = CacheDigest::blake3_file(&entry.path())?;
-            manifest.extend_from_slice(if executable { b"x " } else { b"f " });
+            let (kind, digest) = match read_naming(&entry.path(), &metadata, own)? {
+                Some(contents) => (
+                    b"o ",
+                    CacheDigest::blake3(&renamed(&contents, own, OWN_PATH)),
+                ),
+                None => (
+                    if executable { b"x " } else { b"f " },
+                    CacheDigest::blake3_file(&entry.path())?,
+                ),
+            };
+            manifest.extend_from_slice(kind);
             manifest.extend_from_slice(digest.hash.as_bytes());
             manifest.push(b' ');
             // Length-prefixed, so no spelling of one name can read as another
@@ -737,8 +936,13 @@ fn materialize(
         for (file, executable) in files {
             let source = real.join(file);
             let destination = staging.join(file);
-            mbx_cache_core::clone_or_copy(&source, &destination)
-                .wrap_err_with(|| format!("failed to copy {}", source.display()))?;
+            match read_naming(&source, &std::fs::symlink_metadata(&source)?, real)? {
+                Some(contents) => {
+                    std::fs::write(&destination, renamed(&contents, real, path_bytes(stable)))
+                }
+                None => mbx_cache_core::clone_or_copy(&source, &destination).map(|_| ()),
+            }
+            .wrap_err_with(|| format!("failed to copy {}", source.display()))?;
             // Cargo compares every file in a unit's dep-info with the time it
             // started the unit, and this copy is made after that, while rustc
             // runs. Keeping the build script's time keeps the next build from
@@ -773,6 +977,7 @@ fn materialize(
     let mut copied_manifest = Vec::new();
     let described = describe_tree(
         &staging,
+        stable,
         Path::new(""),
         &mut copied_manifest,
         &mut Vec::new(),
