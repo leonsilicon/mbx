@@ -222,8 +222,12 @@ async fn check(config: &Config, toolchain: Option<&str>) -> Vec<Check> {
     checks.push(Check::pass(
         "config",
         format!(
-            "{} budget, automatic gc {}, managed targets {} at {}; `mbx settings ls` shows every setting",
+            "{} budget{}, automatic gc {}, managed targets {} at {}; `mbx settings ls` shows every setting",
             bytesize::ByteSize::b(config.gc.max_bytes).display().iec(),
+            config.gc.grow_while_free.map_or_else(String::new, |free| format!(
+                ", or more while {} stays free",
+                bytesize::ByteSize::b(free).display().iec()
+            )),
             enabled(config.gc.auto),
             enabled(config.target.views),
             config.target.root.display(),

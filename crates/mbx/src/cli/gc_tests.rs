@@ -2284,3 +2284,30 @@ fn only_a_build_server_size_seen_whole_is_recorded_for_other_accounts() {
         "a part would hide the rest"
     );
 }
+
+#[test]
+fn a_sweep_lets_the_store_outgrow_its_budget_while_the_disk_has_room() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.gc.auto = true;
+    config.gc.interval = Duration::ZERO;
+    config.gc.max_bytes = 1;
+    let retention = RetentionSettings {
+        min_free: None,
+        ..always_short()
+    };
+    let store = config.store_dir();
+    let contents = b"an unrooted shared cache object";
+    LocalCas::new(&store)
+        .store_bytes(&CacheDigest::blake3(contents), contents)
+        .unwrap();
+    let left = || crate::store::stats(&store).unwrap().total_bytes();
+
+    config.gc.grow_while_free = Some(0);
+    sweep_store(&config, &retention);
+    assert_eq!(left(), contents.len() as u64, "the disk has room");
+
+    config.gc.grow_while_free = Some(u64::MAX);
+    sweep_store(&config, &retention);
+    assert_eq!(left(), 0, "no disk has that much free");
+}

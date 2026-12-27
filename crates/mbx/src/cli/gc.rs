@@ -1041,7 +1041,7 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
                 .saturating_add(generated_bytes),
         )
     });
-    let store_budget = store_budget(retention, config.gc.max_bytes, non_store_bytes);
+    let store_budget = store_budget(retention, config.store_budget_now(), non_store_bytes);
     crate::scheduler::prune_flights(&config.cache_dir);
     crate::scheduler::prune_test_history(&config.cache_dir);
     prune_probe_records(config);

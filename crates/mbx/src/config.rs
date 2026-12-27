@@ -893,6 +893,17 @@ struct RawGc {
         default_note = "5% of the cache disk, from 5 GiB to 500 GiB; `gc.max_total_size` when set"
     )]
     max_size: Option<String>,
+    /// Let the action store grow past `gc.max_size` while the cache disk keeps
+    /// this much free space, or `"none"`.
+    ///
+    /// A sweep then evicts shared objects only as far as it takes to leave
+    /// this much free, and never below `gc.max_size`: a disk that something
+    /// else fills cannot empty the store. The store can take more than this
+    /// between two sweeps, up to `gc.max_growth_size`. `gc.max_total_size`,
+    /// when set, still applies, and so does a size given to
+    /// `mbx gc --max-size`.
+    #[usage(env = "MBX_GC_GROW_WHILE_FREE_SIZE", default = "none")]
+    grow_while_free_size: String,
     /// Combined size target for the action store, managed targets, and
     /// incremental state, or `"none"`.
     ///
@@ -1435,6 +1446,9 @@ pub struct TargetSettings {
 pub struct GcSettings {
     pub auto: bool,
     pub max_bytes: u64,
+    /// Free space the cache disk keeps while the store outgrows `max_bytes`;
+    /// `None` holds the store to `max_bytes`.
+    pub grow_while_free: Option<u64>,
     pub interval: Duration,
     /// Free space a store write must leave on the cache disk; `None` stores
     /// regardless.
@@ -1696,6 +1710,7 @@ impl Default for GcSettings {
         Self {
             auto: true,
             max_bytes: STORE_BUDGET.fallback,
+            grow_while_free: None,
             interval: DEFAULT_GC_INTERVAL,
             store_reserve: Some(DEFAULT_STORE_RESERVE),
         }
@@ -1997,6 +2012,8 @@ impl Config {
         let gc = GcSettings {
             auto: raw.gc.auto,
             max_bytes: max_store_bytes,
+            grow_while_free: parse_optional_byte_size(&raw.gc.grow_while_free_size)
+                .wrap_err(Invalid("gc.grow_while_free_size"))?,
             interval: parse_duration(&raw.gc.interval).wrap_err(Invalid("gc.interval"))?,
             store_reserve: parse_optional_byte_size(&raw.gc.store_reserve_size)
                 .wrap_err(Invalid("gc.store_reserve_size"))?,
@@ -2357,6 +2374,32 @@ impl Config {
     pub fn store_dir(&self) -> PathBuf {
         self.cache_dir.join("actions")
     }
+
+    /// What a sweep holds the action store to now: `gc.max_size`, or more while
+    /// the disk has the free space `gc.grow_while_free_size` asks for.
+    ///
+    /// A store or a disk that cannot be measured is held to `gc.max_size`.
+    pub(crate) fn store_budget_now(&self) -> u64 {
+        let measured = self.gc.grow_while_free.and_then(|keep_free| {
+            let space = crate::util::disk_space(&self.cache_dir)?;
+            let used = crate::store::stats(&self.store_dir()).ok()?.total_bytes();
+            Some(grown_store_budget(
+                self.gc.max_bytes,
+                keep_free,
+                used,
+                space.available,
+            ))
+        });
+        measured.unwrap_or(self.gc.max_bytes)
+    }
+}
+
+/// How large a store of `used` bytes may be on a disk with `available` bytes
+/// free that has to keep `keep_free` of them, and at least `max_bytes`.
+fn grown_store_budget(max_bytes: u64, keep_free: u64, used: u64, available: u64) -> u64 {
+    used.saturating_add(available)
+        .saturating_sub(keep_free)
+        .max(max_bytes)
 }
 
 fn workspace_bool(path: &Path, setting: &str, value: &toml_edit::Item) -> Result<bool> {
@@ -3285,6 +3328,35 @@ mod tests {
                 min_free: None,
                 max_growth_bytes: Some(5 * GIB),
             }
+        );
+    }
+
+    #[test]
+    fn the_store_grows_only_into_space_the_disk_can_spare() {
+        let budget = |used, available| grown_store_budget(100 * GIB, 40 * GIB, used, available);
+        assert_eq!(budget(100 * GIB, 100 * GIB), 160 * GIB, "room to grow");
+        assert_eq!(budget(160 * GIB, 30 * GIB), 150 * GIB, "gives back 10 GiB");
+        assert_eq!(
+            budget(110 * GIB, 0),
+            100 * GIB,
+            "never below what it always had"
+        );
+        assert_eq!(budget(20 * GIB, 5 * GIB), 100 * GIB);
+    }
+
+    #[test]
+    fn growing_past_the_store_budget_is_off_until_it_is_set() {
+        let (config, _) = configured_retention(None, &[]).unwrap();
+        assert_eq!(config.gc.grow_while_free, None);
+        assert_eq!(config.store_budget_now(), config.gc.max_bytes);
+        let (config, _) =
+            configured_retention(Some("[gc]\ngrow_while_free_size = \"40GiB\""), &[]).unwrap();
+        assert_eq!(config.gc.grow_while_free, Some(40 * GIB));
+        let error =
+            configured_retention(None, &[("MBX_GC_GROW_WHILE_FREE_SIZE", "lots")]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("gc.grow_while_free_size"),
+            "{error:#}"
         );
     }
 

@@ -261,7 +261,7 @@ longer than the window is not emptied. Results that are not Rust compilations,
 and results a pending grouped CI export still needs, are not affected.
 
 Use time is the result file's access time, which mbx records itself when a
-build restores the result, at most once a day per file. It does not depend on
+build restores the result, at most once an hour per file. It does not depend on
 the filesystem refreshing access times on reads, so it holds under `noatime`,
 on APFS, and on Windows volumes with last-access updates turned off. Choose a
 window longer than you go between building a project and rebuilding it.
@@ -324,6 +324,7 @@ default = "system"
 [gc]
 auto = true
 max_size = "20GiB"       # default: 5% of the cache disk
+grow_while_free_size = "40GiB" # optional; past max_size while this much is free
 incremental_max_size = "20GiB" # default: 5% of the cache disk
 incremental_max_age = "30d"    # default
 events_max_age = "7d"          # default; "none" keeps sessions of any age

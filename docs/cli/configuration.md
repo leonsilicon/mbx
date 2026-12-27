@@ -225,6 +225,16 @@ Keep at most this many newest session event files, or `"none"` for no count limi
 
 Both event limits apply: whichever removes a session first wins. A session a build is still writing is never removed. Each file can grow to `events_max_size` (16 MiB by default).
 
+### `gc.grow_while_free_size`
+
+- **Type:** `string`
+- **Default:** `none`
+- **Set with:** `MBX_GC_GROW_WHILE_FREE_SIZE`
+
+Let the action store grow past `gc.max_size` while the cache disk keeps this much free space, or `"none"`.
+
+A sweep then evicts shared objects only as far as it takes to leave this much free, and never below `gc.max_size`: a disk that something else fills cannot empty the store. The store can take more than this between two sweeps, up to `gc.max_growth_size`. `gc.max_total_size`, when set, still applies, and so does a size given to `mbx gc --max-size`.
+
 ### `gc.incremental_max_age`
 
 - **Type:** `duration`

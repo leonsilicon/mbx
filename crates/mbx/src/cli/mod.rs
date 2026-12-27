@@ -366,7 +366,7 @@ pub fn run() -> Result<ExitCode> {
         Commands::Gc(args) => gc::run(
             &config,
             args.max_size
-                .map_or(config.gc.max_bytes, |requested| requested.as_u64()),
+                .map_or_else(|| config.store_budget_now(), |requested| requested.as_u64()),
             args.dry_run,
             args.json,
             args.rustc_version.as_deref(),

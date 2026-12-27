@@ -796,9 +796,14 @@ incremental_max_age = "30d"
 min_free_size = "20GiB"
 ```
 
+To let the action store use what the disk can spare, set
+`gc.grow_while_free_size`: the store then outgrows `gc.max_size` while the
+cache disk has that much free, and a sweep evicts the results used longest ago
+only to get that space back. It never takes the store below `gc.max_size`.
+
 `"none"` turns off `target.max_size`, `target.max_age`,
 `target.max_executable_builds`, `gc.incremental_max_size`, `gc.incremental_max_age`, `gc.max_total_size`,
-`gc.max_growth_size`, or `gc.min_free_size`. Invalid sizes and durations are errors, so a typo cannot
+`gc.grow_while_free_size`, `gc.max_growth_size`, or `gc.min_free_size`. Invalid sizes and durations are errors, so a typo cannot
 disable collection. `gc.max_size` does not accept `"none"`; the action store
 is always bounded. To stop creating managed targets, see
 [Disable managed targets](#disable-managed-targets).
@@ -813,8 +818,8 @@ whole cache directory is saved and restored as an archive, but not after
 `mbx cache export` and `mbx cache import`: an exported bundle does not carry
 that record, so the class stays empty until the next build that compiles or
 restores something. Within each class the objects builds used longest ago go
-first. mbx records a use when a build restores an object, at most once a day
-per object, so that order is to the day and does not depend on the
+first. mbx records a use when a build restores an object, at most once an hour
+per object, so that order is to the hour and does not depend on the
 filesystem's access-time settings. A poor choice costs a recompile, not correctness.
 
 The action-store budget covers action objects and results. Prediction data,
