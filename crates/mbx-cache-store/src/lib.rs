@@ -2223,9 +2223,9 @@ fn checkout_record_path(store: &Path, identity: &str, workspace_root: &Path) -> 
 /// checkout used, as its build receipt names them, are evicted last of all.
 /// Within each class eviction is least-recently-used by access time, falling
 /// back to modification time. A build that restores a result sets the access
-/// time of the result and every object it names itself, at most once a day,
+/// time of the result and every object it names itself, at most once an hour,
 /// rather than trusting reads to: APFS, `noatime` and large Windows volumes do
-/// not refresh it on a read. So the order is right to the day, and an object
+/// not refresh it on a read. So the order is right to the hour, and an object
 /// nothing has restored since it was written ranks by its write. Evicting a
 /// live object costs a recompile, never correctness.
 pub fn gc(store: &Path, max_bytes: u64) -> Result<GcOutcome> {

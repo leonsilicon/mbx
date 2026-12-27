@@ -99,9 +99,13 @@ impl std::fmt::Display for StoreSpaceRefused {
 impl std::error::Error for StoreSpaceRefused {}
 
 /// How long a recorded use of a store file stands before another use writes
-/// it again: the granularity `relatime` gives, and far finer than any
-/// eviction decision needs.
-pub const USE_REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
+/// it again.
+///
+/// Eviction can tell two uses apart only when they are further apart than this.
+/// Builds of many checkouts can write more than the whole store in a day, and
+/// with a use recorded once a day, a dependency every one of them restores then
+/// looks older than anything written since and goes first.
+pub const USE_REFRESH: Duration = Duration::from_secs(60 * 60);
 
 /// Record that a build used the store file at `path` at `now`.
 ///
