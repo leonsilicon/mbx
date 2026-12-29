@@ -171,6 +171,16 @@ struct FileDigestFlight {
 /// no room.
 const NEWEST_MANIFEST_CANDIDATES: usize = 8;
 
+/// How many of the store's most recently written manifests lend their
+/// predictions to a task that has none for an invocation.
+///
+/// Nothing is inherited here, so an unrelated manifest costs only its read.
+/// Checkouts of one busy repository went through 26 lockfile states in half a
+/// day, and a kind of build that runs twice a day has its predictions behind
+/// all of those. Reading 79 manifests of up to 22 MB took under half a second
+/// and kept 100 MB, once for a build that misses a prediction.
+const BORROWED_MANIFESTS: usize = 128;
+
 /// Remote action-cache access owned by one task session.
 pub struct AgentRemoteCache {
     /// Remote protocol client used by the agent.
@@ -1647,7 +1657,7 @@ impl CacheAgent {
         let named = tokio::task::spawn_blocking(move || fallbacks()).await?;
         let mut tried = BTreeSet::from([task.to_string()]);
         let candidates = named.into_iter().map(|identity| (identity, true)).chain(
-            self.newest_task_identities()
+            self.newest_task_identities(NEWEST_MANIFEST_CANDIDATES)
                 .into_iter()
                 .map(|identity| (identity, false)),
         );
@@ -1720,8 +1730,8 @@ impl CacheAgent {
         Ok((None, None, false))
     }
 
-    /// The identities of the store's most recently written manifests.
-    fn newest_task_identities(&self) -> Vec<String> {
+    /// The identities of the store's `limit` most recently written manifests.
+    fn newest_task_identities(&self, limit: usize) -> Vec<String> {
         let Ok(entries) = fs::read_dir(self.manifest_dir.as_path()) else {
             return Vec::new();
         };
@@ -1759,7 +1769,7 @@ impl CacheAgent {
         manifests.sort_by(|left, right| right.cmp(left));
         manifests
             .into_iter()
-            .take(NEWEST_MANIFEST_CANDIDATES)
+            .take(limit)
             .map(|(_, identity)| identity)
             .collect()
     }
@@ -3984,7 +3994,7 @@ impl CacheAgent {
     /// invocation, the one in the newer manifest.
     fn newest_predictions(&self) -> BTreeMap<CacheDigest, ActionPrediction> {
         let mut predictions = BTreeMap::new();
-        for identity in self.newest_task_identities() {
+        for identity in self.newest_task_identities(BORROWED_MANIFESTS) {
             match self.load_task_manifest(&identity) {
                 Ok(manifest) => {
                     for prediction in manifest.into_iter().flat_map(|found| found.predictions) {

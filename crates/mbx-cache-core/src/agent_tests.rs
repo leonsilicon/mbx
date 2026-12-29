@@ -2071,7 +2071,15 @@ async fn a_prediction_missing_from_a_manifest_is_borrowed_from_another_lockfile(
     for (task, predictions) in [
         (current.clone(), seeded_predictions(&["first"])),
         ("a".repeat(64), vec![other_first, second.clone()]),
-    ] {
+    ]
+    .into_iter()
+    // Lockfile states written since, more than a task would inherit from.
+    .chain((0..3 * NEWEST_MANIFEST_CANDIDATES).map(|index| {
+        (
+            format!("{index:064x}"),
+            seeded_predictions(&[format!("newer {index}").as_str()]),
+        )
+    })) {
         seed.persist_task_manifest(&TaskActionManifest {
             version: TASK_ACTION_MANIFEST_VERSION,
             task,

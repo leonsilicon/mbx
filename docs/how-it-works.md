@@ -110,7 +110,7 @@ prediction is checked against the current inputs: unchanged crates can hit,
 while changed crates compile and record new predictions.
 
 In this fork a group that already has predictions, but none for a compilation,
-also borrows it from the eight most recently written groups, unless a remote
+also borrows it from the 128 most recently written groups, unless a remote
 cache is configured. Checkouts whose lockfiles differ slightly then share what
 either of them compiled.
 
