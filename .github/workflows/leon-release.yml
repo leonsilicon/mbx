@@ -1,0 +1,68 @@
+# Builds this fork's mbx for Macs, tests it and publishes it, so that nobody has to compile it.
+# It runs only for a tag that somebody pushes: git tag v2.6.0-leon.1 && git push origin v2.6.0-leon.1
+name: Leon's mbx
+
+on:
+  push:
+    tags: ["v*-leon.*"]
+
+permissions:
+  contents: read
+
+env:
+  ARCHIVE: mbx-aarch64-apple-darwin.tar.gz
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --locked --release -p mbx
+      - name: Pack
+        run: |
+          strip -x target/release/mbx
+          codesign --force --sign - target/release/mbx
+          target/release/mbx --version
+          tar -czf "$ARCHIVE" -C target/release mbx
+          shasum -a 256 "$ARCHIVE" | tee "$ARCHIVE.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mbx
+          path: mbx-aarch64-apple-darwin.tar.gz*
+
+  test:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release --locked -p mbx-cache-protocol -p mbx-cache-core -p mbx-cache-store -p mbx --no-fail-fast
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+  publish:
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mbx
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: ${{ env.ARCHIVE }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$ARCHIVE" "$ARCHIVE.sha256" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "mbx $GITHUB_REF_NAME" --notes "mbx of the branch \`leon\` for Apple silicon."
