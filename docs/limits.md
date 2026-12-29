@@ -281,7 +281,7 @@ and Windows by putting the rest of the link into the key:
 | Host | The key also identifies |
 | --- | --- |
 | Linux | The resolved `cc` driver and its version, the linker it selects, and the startup objects and libc it resolves (hashed) |
-| macOS | The resolved `cc` driver and its version, the linker it selects, and the SDK |
+| macOS | The resolved `cc` driver and its version (without the release of macOS if `MACOSX_DEPLOYMENT_TARGET` is set), the linker it selects, and the SDK |
 | Windows | `link.exe` or `lld-link`, the MSVC toolset and Windows SDK versions, and the selected VC and Universal CRT libraries |
 
 Two hosts that differ in any of those produce different keys and miss.

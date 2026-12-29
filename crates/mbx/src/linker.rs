@@ -945,18 +945,43 @@ fn probe(
     } else {
         pins.into_vec()
     };
+    let deployment_target = std::env::var("MACOSX_DEPLOYMENT_TARGET").ok();
+    let driver_version = run(driver, &["--version"])?;
     let identity = LinkerIdentity {
         driver: driver
             .to_str()
             .ok_or_else(|| eyre::eyre!("the linker driver path is not valid UTF-8"))?
             .to_owned(),
-        driver_version: run(driver, &["--version"])?,
+        driver_version: match deployment_target {
+            Some(_) => without_darwin_release(&driver_version),
+            None => driver_version,
+        },
         linker_version,
         crt_objects,
         sdk,
-        deployment_target: std::env::var("MACOSX_DEPLOYMENT_TARGET").ok(),
+        deployment_target,
     };
     Ok((identity, pins))
+}
+
+/// A driver's version report without the release of the macOS it runs on.
+///
+/// Apple's clang reports `Target: arm64-apple-darwin27.3.0`, so the same Xcode
+/// on two macOS releases had two identities, and an update of macOS missed every
+/// host link. The release only matters as the default deployment target, so
+/// callers keep it when none is set.
+pub(crate) fn without_darwin_release(report: &str) -> String {
+    let lines = report.split_inclusive('\n').map(|line| {
+        let Some((target, release)) = line
+            .strip_prefix("Target: ")
+            .and_then(|target| target.split_once("-apple-darwin"))
+        else {
+            return line.to_owned();
+        };
+        let rest = release.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+        format!("Target: {target}-apple-darwin{rest}")
+    });
+    lines.collect()
 }
 
 /// Whether `linker` names the `rust-lld` that ships with rustc.

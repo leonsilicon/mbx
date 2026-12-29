@@ -1279,7 +1279,13 @@ fn compiler_identity(compiler: &OsStr, language: CcLanguage) -> Result<CcCompile
     let probe = if is_cl {
         probe_msvc(&executable)?
     } else {
-        probe_executable(&executable, &["-v"], &executable)?
+        let probe = probe_executable(&executable, &["-v"], &executable)?;
+        // As for a link: without a deployment target, clang takes this one.
+        if std::env::var_os("MACOSX_DEPLOYMENT_TARGET").is_some() {
+            crate::linker::without_darwin_release(&probe)
+        } else {
+            probe
+        }
     };
     let family = CcCompilerFamily::classify(&probe)?;
     let target = if family.is_msvc() {

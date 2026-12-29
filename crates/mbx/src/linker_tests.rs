@@ -1725,3 +1725,26 @@ fn a_directory_named_like_a_binary_is_not_the_compiler_pass() {
         "hostx64/x64/cl.exe 19.44.35229.0\n"
     );
 }
+
+#[test]
+fn the_macos_release_is_no_part_of_a_driver_version() {
+    let report = |release: &str, clang: &str| {
+        format!(
+            "Apple clang version {clang}\nTarget: arm64-apple-darwin{release}\nThread model: posix\nInstalledDir: /Applications/Xcode.app/usr/bin\n"
+        )
+    };
+    assert_eq!(
+        without_darwin_release(&report("27.0.0", "21.0.0")),
+        without_darwin_release(&report("27.3.0", "21.0.0"))
+    );
+    assert_ne!(
+        without_darwin_release(&report("27.3.0", "21.0.0")),
+        without_darwin_release(&report("27.3.0", "21.0.1"))
+    );
+    assert_eq!(
+        without_darwin_release(&report("27.3.0", "21.0.0")),
+        report("", "21.0.0")
+    );
+    let gcc = "cc (Debian 14.2.0-19) 14.2.0\nCopyright (C) 2024\n";
+    assert_eq!(without_darwin_release(gcc), gcc);
+}
