@@ -444,6 +444,9 @@ pub struct CacheAgent {
     task_actions: Arc<Mutex<BTreeMap<String, TaskActionState>>>,
     /// Where a task may inherit predictions from, by task identity.
     task_fallbacks: Arc<Mutex<BTreeMap<String, TaskFallbacks>>>,
+    /// What the store's newest manifests hold, read when a task first lacks a
+    /// prediction. See [`Self::borrowed_prediction`].
+    borrowed_predictions: Arc<tokio::sync::OnceCell<BTreeMap<CacheDigest, ActionPrediction>>>,
     next_task_run: Arc<AtomicU64>,
     manifest_write_lock: Arc<Mutex<()>>,
     remote: Option<Arc<RemoteCacheClient>>,
@@ -1124,6 +1127,7 @@ impl CacheAgent {
             recorded_compilers: Arc::new(compilers::RecordedCompilers::new(&cache_dir)),
             task_actions: Arc::new(Mutex::new(BTreeMap::new())),
             task_fallbacks: Arc::new(Mutex::new(BTreeMap::new())),
+            borrowed_predictions: Arc::new(tokio::sync::OnceCell::new()),
             next_task_run: Arc::new(AtomicU64::new(0)),
             manifest_write_lock: Arc::new(Mutex::new(())),
             remote,
@@ -2853,7 +2857,7 @@ impl CacheAgent {
                 self.store_action_result(&result, connection).await
             }
             AgentRequest::FindActionPrediction { task, invocation } => {
-                self.find_action_prediction(&task, &invocation)
+                self.find_action_prediction(&task, &invocation).await
             }
             AgentRequest::RecordActionPrediction { task, prediction } => {
                 self.record_action_prediction(&task, prediction)
@@ -3919,24 +3923,80 @@ impl CacheAgent {
         Ok(Some((run, record)))
     }
 
-    fn find_action_prediction(
+    async fn find_action_prediction(
         &self,
         task: &str,
         invocation: &CacheDigest,
     ) -> Result<AgentResponse> {
         validate_task_identity(task)?;
         invocation.validate()?;
-        let (prediction, prefetch) = {
+        let (prediction, prefetch, manifest) = {
             let mut tasks = self.task_actions.lock().unwrap();
             let Some(state) = tasks.get_mut(task) else {
                 return Ok(AgentResponse::ActionPrediction { prediction: None });
             };
-            activate_prediction_adapter(state, invocation)
+            let (prediction, prefetch) = activate_prediction_adapter(state, invocation);
+            (prediction, prefetch, state.manifest.clone())
         };
         if let Some(prefetch) = prefetch {
             self.spawn_prefetch_predictions(prefetch);
         }
+        let prediction = match prediction {
+            Some(prediction) => Some(prediction),
+            None => self.borrowed_prediction(&manifest, invocation).await,
+        };
         Ok(AgentResponse::ActionPrediction { prediction })
+    }
+
+    /// The prediction another lockfile's builds recorded for an invocation that
+    /// `task` has none for.
+    ///
+    /// A lockfile changes whenever a workspace crate gains a dependency, and each
+    /// state has a manifest of its own, so checkouts a commit apart would compile
+    /// what the other one just stored. An invocation names everything about a
+    /// compilation but its inputs' contents, and a prediction only says which
+    /// files to hash, so one from another manifest can cost a lookup but never
+    /// restore a wrong result. A unit that uses one records it for its own task.
+    ///
+    /// Only for a task that was offered fallbacks, and only without a remote,
+    /// which has to know where each prediction came from.
+    async fn borrowed_prediction(
+        &self,
+        task: &str,
+        invocation: &CacheDigest,
+    ) -> Option<ActionPrediction> {
+        if self.remote.is_some() || !self.task_fallbacks.lock().unwrap().contains_key(task) {
+            return None;
+        }
+        let borrowed = self
+            .borrowed_predictions
+            .get_or_init(|| async {
+                let agent = self.clone();
+                tokio::task::spawn_blocking(move || agent.newest_predictions())
+                    .await
+                    .unwrap_or_default()
+            })
+            .await;
+        borrowed.get(invocation).cloned()
+    }
+
+    /// The predictions of the store's newest manifests; of two for the same
+    /// invocation, the one in the newer manifest.
+    fn newest_predictions(&self) -> BTreeMap<CacheDigest, ActionPrediction> {
+        let mut predictions = BTreeMap::new();
+        for identity in self.newest_task_identities() {
+            match self.load_task_manifest(&identity) {
+                Ok(manifest) => {
+                    for prediction in manifest.into_iter().flat_map(|found| found.predictions) {
+                        predictions
+                            .entry(prediction.invocation.clone())
+                            .or_insert(prediction);
+                    }
+                }
+                Err(error) => debug!("predictions of {identity} were not borrowed: {error:#}"),
+            }
+        }
+        predictions
     }
 
     fn record_action_prediction(

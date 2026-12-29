@@ -109,6 +109,11 @@ states from Git history, then in recent local store records. Each borrowed
 prediction is checked against the current inputs: unchanged crates can hit,
 while changed crates compile and record new predictions.
 
+In this fork a group that already has predictions, but none for a compilation,
+also borrows it from the eight most recently written groups, unless a remote
+cache is configured. Checkouts whose lockfiles differ slightly then share what
+either of them compiled.
+
 mbx saves the borrowed record under the new lockfile for subsequent commands,
 and eligible trusted CI builds publish it remotely. A shallow clone limits
 which history is available. For GitHub Actions' default pull-request merge

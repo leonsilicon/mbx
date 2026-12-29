@@ -2060,6 +2060,68 @@ async fn a_task_without_a_manifest_inherits_the_first_fallback_that_has_one() {
 }
 
 #[tokio::test]
+async fn a_prediction_missing_from_a_manifest_is_borrowed_from_another_lockfile() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let current = "b".repeat(64);
+    let seed = CacheAgent::new(&cache, "test-version");
+    let mut other_first = seeded_predictions(&["first"]).remove(0);
+    other_first.action = CacheDigest::blake3(b"another checkout's action");
+    let second = seeded_predictions(&["second"]).remove(0);
+    for (task, predictions) in [
+        (current.clone(), seeded_predictions(&["first"])),
+        ("a".repeat(64), vec![other_first, second.clone()]),
+    ] {
+        seed.persist_task_manifest(&TaskActionManifest {
+            version: TASK_ACTION_MANIFEST_VERSION,
+            task,
+            predictions,
+        })
+        .unwrap();
+    }
+    async fn find(agent: &CacheAgent, run: &str, label: &[u8]) -> Option<ActionPrediction> {
+        match agent
+            .respond(AgentRequest::FindActionPrediction {
+                task: run.to_string(),
+                invocation: CacheDigest::blake3(label),
+            })
+            .await
+        {
+            AgentResponse::ActionPrediction { prediction } => prediction,
+            response => panic!("unexpected response: {response:?}"),
+        }
+    }
+
+    // A task nobody offered fallbacks for only has its own manifest.
+    let alone = CacheAgent::new(&cache, "test-version");
+    let run = alone.begin_task(&current).await.unwrap();
+    assert_eq!(find(&alone, &run, b"second").await, None);
+
+    let agent = CacheAgent::new(&cache, "test-version");
+    agent.register_task_fallbacks(&current, Vec::new).unwrap();
+    let run = agent.begin_task(&current).await.unwrap();
+    // Its own prediction wins over the other lockfile's.
+    assert_eq!(
+        find(&agent, &run, b"first").await,
+        Some(seeded_predictions(&["first"]).remove(0))
+    );
+    assert_eq!(find(&agent, &run, b"second").await, Some(second.clone()));
+    assert_eq!(find(&agent, &run, b"unknown").await, None);
+
+    // The unit that used it records it, so the next command has its own.
+    agent
+        .respond(AgentRequest::RecordActionPrediction {
+            task: run.clone(),
+            prediction: second.clone(),
+        })
+        .await;
+    agent.commit_task(&run).await.unwrap();
+    let manifest = agent.load_task_manifest(&current).unwrap().unwrap();
+    assert_eq!(manifest.predictions.len(), 2);
+    assert!(manifest.predictions.contains(&second));
+}
+
+#[tokio::test]
 async fn an_unpublished_locally_inherited_fallback_is_withheld_from_its_new_identity() {
     let directory = tempfile::tempdir().unwrap();
     let cache = directory.path().join("cache");
