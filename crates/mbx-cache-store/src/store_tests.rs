@@ -5004,7 +5004,7 @@ fn restored_predictions_over_the_limit_give_way_oldest_first() {
     let workspace = source.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let identity = "e".repeat(64);
-    let limit = 16 * 1024;
+    let limit = 64 * 1024;
     // One stored result stands in for every restored action: only the
     // predictions' count matters to the bound.
     let action = store_result(source.path(), "shared result", &[]);

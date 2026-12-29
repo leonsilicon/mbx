@@ -8,6 +8,7 @@ use crate::{
 use eyre::{Context, Result, bail};
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream};
 use log::{debug, warn};
+use mbx_cache_protocol::MAX_TASK_ACTION_PREDICTIONS;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -68,12 +69,7 @@ const MAX_EXECUTABLE_IDENTITIES: usize = 64;
 const MAX_EXECUTABLE_IDENTITY_SIZE: usize = 64 * 1024;
 const MAX_EXECUTABLE_IDENTITY_BYTES: usize = 256 * 1024;
 const TASK_ACTION_MANIFEST_VERSION: u8 = 1;
-/// This and the byte budget below are larger than in the release, for a local store only: a workspace of a thousand
-/// packages that is built for several targets uses more than 26,000 units a day, and a unit without a prediction is
-/// compiled although the store holds its result. A remote reader takes 16,384 predictions and 16 MiB, so a manifest
-/// past that can't be shared through a remote cache.
-const MAX_TASK_ACTION_PREDICTIONS: usize = 64 * 1024;
-/// Serialized-size budget for a task manifest.
+/// Serialized-size budget for a task manifest, for a local store only (see [`MAX_TASK_ACTION_PREDICTIONS`]).
 const MAX_TASK_MANIFEST_BYTES: usize = 96 * 1024 * 1024;
 const TASK_ACTION_LRU_REFRESH_MARGIN: usize = MAX_TASK_ACTION_PREDICTIONS / 16;
 /// Longest shim diagnostic the agent accepts, in bytes.

@@ -56,7 +56,11 @@ pub const BLOB_PACK_HEADER_BYTES: u64 = 1 + 32 + 8;
 /// Maximum number of digests in a batch request supported by the protocol.
 pub const MAX_BATCH_ITEMS: usize = 10_000;
 /// Maximum predictions carried by one task action manifest.
-pub const MAX_TASK_ACTION_PREDICTIONS: usize = 16 * 1024;
+///
+/// Four times as many as in the release, for a local store only: a workspace of a thousand packages that is built for
+/// several targets uses more than 26,000 units a day, and a unit without a prediction is compiled although the store
+/// holds its result. A remote reader takes 16,384 and 16 MiB, so a manifest past that can't be shared through one.
+pub const MAX_TASK_ACTION_PREDICTIONS: usize = 64 * 1024;
 /// Maximum serialized adapter payload in one action prediction.
 pub const MAX_ACTION_PREDICTION_PAYLOAD: usize = 256 * 1024;
 /// Maximum opaque lease-token length accepted for an action promise.

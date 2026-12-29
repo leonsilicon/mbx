@@ -7735,10 +7735,10 @@ fn task_predictions_are_pruned_to_fit_the_serialized_byte_budget() {
             action: CacheDigest::blake3(invocation.hash.as_bytes()),
             invocation,
             adapter: "rustc".into(),
-            payload: format!("\"{}\"", "x".repeat(4096)),
+            payload: format!("\"{}\"", "x".repeat(24 * 1024)),
         }
     };
-    // Well under the entry limit, but about 20 MiB serialized.
+    // Well under the entry limit, but about 120 MiB serialized.
     let predictions: Vec<_> = (0..5000).map(prediction).collect();
     let newest = predictions.last().unwrap().invocation.clone();
     let protected = BTreeSet::from([newest.clone()]);
@@ -7753,7 +7753,7 @@ fn task_predictions_are_pruned_to_fit_the_serialized_byte_budget() {
         predictions: kept,
     };
     assert!(manifest.validate());
-    assert!(canonical_json(&manifest).unwrap().len() <= crate::MAX_REMOTE_JSON_BYTES as usize);
+    assert!(canonical_json(&manifest).unwrap().len() <= MAX_TASK_MANIFEST_BYTES);
 }
 
 #[test]
@@ -7765,7 +7765,7 @@ fn task_predictions_protected_beyond_the_byte_budget_are_refused() {
                 action: CacheDigest::blake3(invocation.hash.as_bytes()),
                 invocation,
                 adapter: "rustc".into(),
-                payload: format!("\"{}\"", "x".repeat(4096)),
+                payload: format!("\"{}\"", "x".repeat(24 * 1024)),
             }
         })
         .collect();
