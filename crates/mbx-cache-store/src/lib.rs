@@ -1413,7 +1413,7 @@ struct ManifestPrune {
 /// claims.
 ///
 /// A manifest has one file per task identity and nothing else removes it, so
-/// without this the directory only grows: a manifest can reach 15 MiB and every
+/// without this the directory only grows: a manifest can reach 96 MiB and every
 /// lockfile change mints a new identity. Rooting already ignores manifests of
 /// unclaimed identities, so removing one changes no eviction decision; the
 /// worst it costs is a cold prefetch the next time that identity is built.

@@ -115,8 +115,9 @@ which history is available. For GitHub Actions' default pull-request merge
 checkout, `fetch-depth: 2` includes the base parent; a depth-one checkout relies
 on local store records.
 
-A lockfile's predictions are kept in one manifest, which holds at most 16,384
-predictions and 15 MiB, so a remote cache can always serve it. The predictions
+A lockfile's predictions are kept in one manifest, which holds at most 65,536
+predictions and 96 MiB in this fork (16,384 and 15 MiB in the release, so that a
+remote cache can always serve it). The predictions
 recorded or used most recently are kept, so a manifest that has to give
 something up drops what the latest commands did not need. Among one command's
 own predictions, the ones that save the least compiler time for the space they

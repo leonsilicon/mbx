@@ -5531,14 +5531,18 @@ fn hit_only_commits_refresh_order_near_the_byte_budget() {
             (0..count).map(|index| timed_prediction(&format!("large {index}"), 1, 200 * 1024)),
         )
     };
-    // About 10 MiB and about 15 MiB serialized.
-    assert!(!should_refresh_task_prediction_order(&large(50), true));
-    assert!(should_refresh_task_prediction_order(&large(76), true));
-    assert!(!should_refresh_task_prediction_order(&large(76), false));
+    // About two thirds of the budget and about all of it, serialized.
+    let full = MAX_TASK_MANIFEST_BYTES / (200 * 1024);
+    assert!(!should_refresh_task_prediction_order(
+        &large(full * 2 / 3),
+        true
+    ));
+    assert!(should_refresh_task_prediction_order(&large(full), true));
+    assert!(!should_refresh_task_prediction_order(&large(full), false));
 
     // Payloads under half the budget can still fill it once every quote in
     // them is escaped and each entry's digests are added.
-    let escaped = predictions_by_invocation((0..1000).map(|index| {
+    let escaped = predictions_by_invocation((0..6400).map(|index| {
         let mut prediction = timed_prediction(&format!("escaped {index}"), 1, 0);
         prediction.payload = format!(r#"["{}"]"#, r#"\""#.repeat(3650));
         prediction
@@ -5603,7 +5607,7 @@ fn a_run_orders_its_predictions_least_valuable_first() {
 fn an_overflowing_commit_retires_the_earlier_runs_cheapest_predictions() {
     let run = |command: &str| {
         let large = (0..40).map(|index| {
-            timed_prediction(&format!("{command} large {index}"), 50_000_000, 240 * 1024)
+            timed_prediction(&format!("{command} large {index}"), 50_000_000, 1536 * 1024)
         });
         let small = (0..12)
             .map(|index| timed_prediction(&format!("{command} small {index}"), 30_000_000, 600));

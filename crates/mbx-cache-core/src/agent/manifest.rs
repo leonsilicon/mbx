@@ -547,9 +547,8 @@ pub fn update_task_predictions_in_order(
         }
     }
     // The count bound alone does not bound the serialized size, because a
-    // payload is adapter-defined. The remote reader refuses anything over its
-    // own byte limit, so retire the oldest unprotected entries until what is
-    // published fits.
+    // payload is adapter-defined, so retire the oldest unprotected entries until
+    // the manifest fits its byte budget.
     let sizes = kept
         .iter()
         .map(serialized_prediction_bytes)

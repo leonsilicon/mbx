@@ -1721,7 +1721,7 @@ fn grouped_export_keeps_each_commands_predictions_and_newest_conflicts() {
 
 #[test]
 fn import_prunes_the_oldest_entry_from_a_full_manifest() {
-    const TASK_MANIFEST_LIMIT: usize = 16 * 1024;
+    const TASK_MANIFEST_LIMIT: usize = 64 * 1024;
 
     let destination = tempfile::tempdir().unwrap();
     let identity = "3".repeat(64);
