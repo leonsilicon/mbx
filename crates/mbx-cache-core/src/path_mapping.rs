@@ -212,6 +212,21 @@ impl PathAliases {
         if !root.is_absolute() || root.components().any(|c| c == Component::ParentDir) {
             return;
         }
+        // Asking for a directory's own path takes one call, where the walk
+        // below lists two directories and looks up each component. A build
+        // passes hundreds of these, so the walk is only for what the answer
+        // does not settle: a link, another spelling, or a missing directory.
+        #[cfg(target_os = "macos")]
+        if suffix
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            let physical = expected.join(suffix);
+            if directory_path(path).as_deref() == Some(physical.as_path()) {
+                self.files.borrow_mut().insert(path.to_path_buf(), physical);
+                return;
+            }
+        }
         let mut components = suffix.components();
         let mut directory = root.to_path_buf();
         let mut physical = expected.to_path_buf();
@@ -288,7 +303,14 @@ impl PathAliases {
                 // Resolve ancestors with realpath, which looks up their names
                 // without enumerating them. Recursing through this memo would
                 // list /nix/store just to reach a header inside one package.
-                self.remember_directory(parent, std::fs::canonicalize(parent)?)
+                // A dependency's directory was often resolved as a search path
+                // before the artifact inside it is named.
+                let resolved = self.files.borrow().get(parent).cloned();
+                let physical = match resolved {
+                    Some(physical) => physical,
+                    None => std::fs::canonicalize(parent)?,
+                };
+                self.remember_directory(parent, physical)
             }
         };
         let candidate = resolved_parent.path.join(name);
@@ -321,6 +343,59 @@ impl PathAliases {
             .insert(path.to_path_buf(), result.clone());
         Ok(result)
     }
+}
+
+/// The path the filesystem itself gives a directory, following links to it.
+///
+/// Only for directories: a file with several hard links has several names, and
+/// the filesystem may answer with one that was not asked about.
+#[cfg(target_os = "macos")]
+fn directory_path(path: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    // The reply: its length, the object type, then an offset (from the
+    // reference's own position) and a length, NUL included, for the path.
+    const TYPE: usize = 4;
+    const REFERENCE: usize = 8;
+    const HEADER: usize = 16;
+    // `sys/vnode.h`; the libc crate does not have it.
+    const VDIR: u32 = 2;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut request = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_OBJTYPE | libc::ATTR_CMN_FULLPATH,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut reply = [0_u8; HEADER + libc::PATH_MAX as usize];
+    // SAFETY: `path` is NUL-terminated, `request` is a complete attribute
+    // list, and the call writes at most `reply.len()` bytes into `reply`.
+    let status = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            std::ptr::from_mut(&mut request).cast(),
+            reply.as_mut_ptr().cast(),
+            reply.len(),
+            0,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let word = |at: usize| Some(u32::from_ne_bytes(reply.get(at..at + 4)?.try_into().ok()?));
+    if word(TYPE)? != VDIR {
+        return None;
+    }
+    let start = REFERENCE.checked_add(word(REFERENCE)? as usize)?;
+    let end = start.checked_add(word(REFERENCE + 4)? as usize)?;
+    // A reply that did not fit reports the length it needed.
+    let (nul, text) = reply.get(start..end)?.split_last()?;
+    (*nul == 0 && text.starts_with(b"/"))
+        .then(|| PathBuf::from(std::ffi::OsString::from_vec(text.to_vec())))
 }
 
 fn resolve_mapping_root(root: &Path) -> PathBuf {
@@ -476,6 +551,93 @@ mod unix_tests {
                 resolve_path_aliases(&path)
             );
         }
+    }
+
+    /// Every spelling of a dependency directory has to resolve as `realpath`
+    /// resolves it, whether or not one call to the filesystem settled it.
+    #[test]
+    fn primed_directories_resolve_as_realpath_does() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let build = root.join("Build");
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&build, &alias).unwrap();
+        std::fs::create_dir_all(build.join("One/id/out")).unwrap();
+        std::fs::create_dir_all(build.join("two/id")).unwrap();
+        std::fs::create_dir_all(root.join("outside/id/out")).unwrap();
+        std::fs::write(build.join("two/id/file"), "").unwrap();
+        std::fs::hard_link(build.join("two/id/file"), build.join("two/id/other")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), build.join("three")).unwrap();
+        std::os::unix::fs::symlink(build.join("One/id/out"), build.join("two/id/out")).unwrap();
+        let aliases = PathAliases::default();
+        for base in [&build, &alias] {
+            for suffix in [
+                "One/id/out",
+                "one/ID/out",
+                "One/id/../id/out",
+                "One/id/missing",
+                "two/id/out",
+                "two/id/file",
+                "two/id/other",
+                "three/id/out",
+                "missing/id/out",
+            ] {
+                let path = base.join(suffix);
+                aliases.prime_subtree(&path, base, &build);
+                let normalized = normalize_components(&path);
+                let expected = std::fs::canonicalize(&normalized)
+                    .unwrap_or_else(|_| resolve_path_aliases(&normalized));
+                assert_eq!(
+                    resolve_path_aliases_with(&aliases, &normalized),
+                    expected,
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_plain_dependency_directory_is_primed_without_listing_its_parents() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let build = root.join("build");
+        let out = build.join("one/id/out");
+        std::fs::create_dir_all(&out).unwrap();
+        let aliases = PathAliases::default();
+        aliases.prime_subtree(&out, &build, &build);
+        assert_eq!(aliases.files.borrow().get(&out), Some(&out));
+        assert!(aliases.directories.borrow().is_empty());
+        // An artifact inside it needs only that directory listed.
+        let artifact = out.join("libone.rmeta");
+        std::fs::write(&artifact, "").unwrap();
+        assert_eq!(resolve_path_aliases_with(&aliases, &artifact), artifact);
+        assert_eq!(aliases.directories.borrow().len(), 1);
+        // The parents were never proven to be anywhere else than here.
+        let elsewhere = PathAliases::default();
+        elsewhere.prime_subtree(&out, &build, &root.join("other"));
+        assert!(elsewhere.files.borrow().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_filesystem_names_only_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let file = root.join("file");
+        std::fs::write(&file, "").unwrap();
+        std::os::unix::fs::symlink(&root, root.join("link")).unwrap();
+        assert_eq!(directory_path(&root), Some(root.clone()));
+        assert_eq!(directory_path(&root.join("link")), Some(root.clone()));
+        assert_eq!(directory_path(&file), None);
+        assert_eq!(directory_path(&root.join("missing")), None);
+        let mut deep = root.clone();
+        while deep.as_os_str().len() < 900 {
+            deep.push("d".repeat(100));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        assert_eq!(directory_path(&deep), Some(deep));
     }
 
     #[test]

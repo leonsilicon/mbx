@@ -16,8 +16,8 @@ use mbx_cache_core::{
 };
 use mbx_cache_rustc::{
     ActionContext, ActionInput, BypassReason, CompilerIdentity, DiscoveredInputs, LinkerIdentity,
-    ParseOptions, PathMapping, RustcAction, RustcDepInfo, RustcInputPrediction, RustcInvocation,
-    RustcOutputs, normalize_input_path, normalize_mapped_path, redact_environment,
+    ParseOptions, PathAliases, PathMapping, RustcAction, RustcDepInfo, RustcInputPrediction,
+    RustcInvocation, RustcOutputs, normalize_input_path, normalize_mapped_path, redact_environment,
     restore_environment,
 };
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime};
 
@@ -203,6 +204,9 @@ struct Compilation<'a> {
     /// (incremental identity, predictions, flights) avoid re-normalizing every
     /// `--extern` and required input path from scratch.
     invocation_digest: std::cell::OnceCell<CacheDigest>,
+    /// The paths resolved for the lookups that come before this compilation
+    /// waits for anything. Nothing after a wait or a compiler run may use it.
+    aliases: Rc<PathAliases>,
     /// The action key of the last lookup that missed, for a workspace crate's
     /// flight; see [`join_flight`].
     missed: std::cell::RefCell<Option<CacheDigest>>,
@@ -222,7 +226,10 @@ impl Compilation<'_> {
         if let Some(digest) = self.invocation_digest.get() {
             return Ok(digest.clone());
         }
-        let digest = self.invocation.invocation_digest(context)?;
+        let _phase = crate::phase_timing::phase("key");
+        let digest = self
+            .invocation
+            .invocation_digest_with_aliases(context, &self.aliases)?;
         let _ = self.invocation_digest.set(digest.clone());
         Ok(digest)
     }
@@ -458,6 +465,7 @@ fn compile_cached(
         linker,
         incremental_state: None,
         invocation_digest: std::cell::OnceCell::new(),
+        aliases: Rc::default(),
         missed: Default::default(),
     };
     // Verification may select a consumer of an unsampled private artifact,
@@ -808,6 +816,7 @@ fn compile_cached(
                             &flight.invocation,
                             &prediction.payload,
                             Some(&prediction.action),
+                            &Rc::default(),
                             true,
                             &mut action_lookup_attempted,
                             learned_enabled,
@@ -2314,6 +2323,7 @@ fn compile_execution_only_build_script(
                     linker,
                     incremental_state: None,
                     invocation_digest: std::cell::OnceCell::new(),
+                    aliases: Rc::default(),
                     missed: Default::default(),
                 };
                 // The linker may be identified after it ran, so it has to be
@@ -4163,6 +4173,7 @@ fn restore_predicted_result(
         // Only a completed remote promise must still name the exact action it
         // promised before any of that action's outputs may be materialized.
         None,
+        &compilation.aliases,
         restore_outputs,
         action_lookup_attempted,
         learned_enabled,
@@ -4185,6 +4196,7 @@ fn restore_prediction_payload(
     invocation_digest: &CacheDigest,
     payload: &str,
     expected_action: Option<&CacheDigest>,
+    aliases: &Rc<PathAliases>,
     restore_outputs: bool,
     action_lookup_attempted: &mut bool,
     learned_enabled: bool,
@@ -4209,7 +4221,7 @@ fn restore_prediction_payload(
     )?;
     discovered.clone().apply_to(&mut context)?;
     crate::proc_macro_identity::apply(&mut context.inputs);
-    let candidates = ActionCandidates::build(compilation, context)?;
+    let candidates = ActionCandidates::build(compilation, context, aliases)?;
     if let Some(diagnostic) = diagnostic {
         *diagnostic = candidates
             .ordered()
@@ -4301,13 +4313,18 @@ struct ActionCandidates {
 }
 
 impl ActionCandidates {
-    fn build(compilation: &Compilation<'_>, context: ActionContext) -> Result<Self> {
+    fn build(
+        compilation: &Compilation<'_>,
+        context: ActionContext,
+        aliases: &Rc<PathAliases>,
+    ) -> Result<Self> {
         Ok(Self {
             split_dwarf: compilation.invocation.has_split_dwarf(),
-            literal: compilation.invocation.action_with_incremental_state(
+            literal: compilation.invocation.action_with_aliases(
                 context,
                 compilation.linker.clone(),
                 compilation.incremental_state.clone(),
+                aliases,
             )?,
         })
     }
@@ -4487,7 +4504,8 @@ fn action_from_dep_info(
     dep_info: &Path,
 ) -> Result<(ActionCandidates, DiscoveredInputs)> {
     let dep_info = RustcDepInfo::read(dep_info)?;
-    action_from_parsed_dep_info(compilation, &dep_info)
+    // The compiler has run since the lookups, so every path is resolved again.
+    action_from_parsed_dep_info(compilation, &dep_info, &Rc::default())
 }
 
 fn action_from_current_dep_info(
@@ -4498,7 +4516,7 @@ fn action_from_current_dep_info(
     // Discovered first: a crate that cannot be keyed has to say so even when
     // its environment changed too, or it would miss the churn fallback for
     // uncacheable crates. A changed environment still refuses the lookup.
-    let action = action_from_parsed_dep_info(compilation, &dep_info)?;
+    let action = action_from_parsed_dep_info(compilation, &dep_info, &compilation.aliases)?;
     verify_environment(&dep_info.environment)?;
     Ok(action)
 }
@@ -4506,6 +4524,7 @@ fn action_from_current_dep_info(
 fn action_from_parsed_dep_info(
     compilation: &Compilation<'_>,
     dep_info: &RustcDepInfo,
+    aliases: &Rc<PathAliases>,
 ) -> Result<(ActionCandidates, DiscoveredInputs)> {
     let _phase = crate::phase_timing::phase("key");
     let Compilation {
@@ -4523,7 +4542,7 @@ fn action_from_parsed_dep_info(
     let mut context = base_action_context(compilation.rustc, working_dir, portable, invocation)?;
     discovered.clone().apply_to(&mut context)?;
     crate::proc_macro_identity::apply(&mut context.inputs);
-    let candidates = ActionCandidates::build(compilation, context)?;
+    let candidates = ActionCandidates::build(compilation, context, aliases)?;
     Ok((candidates, discovered))
 }
 
@@ -5124,6 +5143,8 @@ fn restore_flight_prediction(
         invocation_digest,
         payload,
         None,
+        // Another compilation may have been waited for since the first lookup.
+        &Rc::default(),
         true,
         action_lookup_attempted,
         learned_enabled,
@@ -5142,6 +5163,7 @@ fn refresh_prediction(
     action: &CacheDigest,
     discovered: &DiscoveredInputs,
 ) -> Result<CompileTiming> {
+    let _phase = crate::phase_timing::phase("predict");
     let context = base_action_context(
         compilation.rustc,
         compilation.working_dir,
@@ -5171,7 +5193,11 @@ fn refresh_prediction(
     // rebuilt costs the next build a lookup; it does not make the time this
     // build just saved any less real.
     let recorded = (|| {
-        let mut prediction = compilation.invocation.prediction(&context, discovered)?;
+        let mut prediction = compilation.invocation.prediction_with_aliases(
+            &context,
+            discovered,
+            &compilation.aliases,
+        )?;
         prediction.compiler_duration_ns = timing.duration_ns;
         prediction.compiler_cpu_ns = timing.cpu_ns;
         prediction.crate_name.clone_from(&timing.crate_name);

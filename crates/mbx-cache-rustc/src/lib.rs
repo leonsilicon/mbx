@@ -29,8 +29,8 @@
 #![deny(missing_docs)]
 
 use mbx_cache_core::{
-    CacheDigest, FileDigestCache, PathAliases, PathMapping as SharedPathMapping,
-    PathNormalizationError, canonical_json, normalize_mapped_path as normalize_shared_path,
+    CacheDigest, FileDigestCache, PathMapping as SharedPathMapping, PathNormalizationError,
+    canonical_json, normalize_mapped_path as normalize_shared_path,
     normalize_resolved_mapped_path_with as normalize_resolved_shared_path_with,
     resolve_path_mappings,
 };
@@ -38,9 +38,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use thiserror::Error;
 
 mod dep_info;
+
+pub use mbx_cache_core::PathAliases;
 
 const NIX_STORE_ROOT: &str = "/nix/store";
 
@@ -1175,7 +1178,25 @@ impl RustcInvocation {
         linker: Option<LinkerIdentity>,
         incremental_state: Option<String>,
     ) -> Result<RustcAction, BypassReason> {
+        self.action_with_aliases(context, linker, incremental_state, &Rc::default())
+    }
+
+    /// [`Self::action_with_incremental_state`], resolving paths through
+    /// `aliases`.
+    ///
+    /// A compilation builds its action, its invocation digest and its
+    /// prediction from the same hundreds of paths, one after the other. A memo
+    /// passed to all three resolves each path once. It must not outlive a wait
+    /// or a compiler run, after which a link may lead somewhere else.
+    pub fn action_with_aliases(
+        &self,
+        context: ActionContext,
+        linker: Option<LinkerIdentity>,
+        incremental_state: Option<String>,
+        aliases: &Rc<PathAliases>,
+    ) -> Result<RustcAction, BypassReason> {
         ActionBuilder::new(self, context)
+            .resolving_through(aliases)
             .linked_by(linker)
             .carrying_incremental_state(incremental_state)
             .build()
@@ -1183,7 +1204,19 @@ impl RustcInvocation {
 
     /// Fingerprint the modeled invocation before dependency contents are known.
     pub fn invocation_digest(&self, context: &ActionContext) -> Result<CacheDigest, BypassReason> {
-        let descriptor = ActionBuilder::new(self, context.clone()).invocation_descriptor()?;
+        self.invocation_digest_with_aliases(context, &Rc::default())
+    }
+
+    /// [`Self::invocation_digest`], resolving paths through `aliases`; see
+    /// [`Self::action_with_aliases`].
+    pub fn invocation_digest_with_aliases(
+        &self,
+        context: &ActionContext,
+        aliases: &Rc<PathAliases>,
+    ) -> Result<CacheDigest, BypassReason> {
+        let descriptor = ActionBuilder::new(self, context.clone())
+            .resolving_through(aliases)
+            .invocation_descriptor()?;
         let bytes = canonical_json(&descriptor)
             .map_err(|error| BypassReason::Serialization(error.to_string()))?;
         Ok(CacheDigest::blake3(&bytes))
@@ -1196,7 +1229,18 @@ impl RustcInvocation {
         context: &ActionContext,
         discovered: &DiscoveredInputs,
     ) -> Result<RustcInputPrediction, BypassReason> {
-        let builder = ActionBuilder::new(self, context.clone());
+        self.prediction_with_aliases(context, discovered, &Rc::default())
+    }
+
+    /// [`Self::prediction`], resolving paths through `aliases`; see
+    /// [`Self::action_with_aliases`].
+    pub fn prediction_with_aliases(
+        &self,
+        context: &ActionContext,
+        discovered: &DiscoveredInputs,
+        aliases: &Rc<PathAliases>,
+    ) -> Result<RustcInputPrediction, BypassReason> {
+        let builder = ActionBuilder::new(self, context.clone()).resolving_through(aliases);
         builder.validate_mappings()?;
         let mut native_directories = BTreeSet::new();
         let mut native_directory_paths = Vec::new();
@@ -3434,10 +3478,11 @@ struct ActionBuilder<'a> {
     store_root: &'a str,
     context: ActionContext,
     mappings: Vec<SharedPathMapping>,
-    /// The directories resolved while building this one action. Its inputs
-    /// share a few parents, and resolving each once is what keeps a crate
-    /// with hundreds of them from paying a `realpath` walk per input.
-    aliases: PathAliases,
+    /// The directories already resolved, for this one action unless the caller
+    /// shares them. Its inputs share a few parents, and resolving each once is
+    /// what keeps a crate with hundreds of them from paying a `realpath` walk
+    /// per input.
+    aliases: Rc<PathAliases>,
     linker: Option<LinkerIdentity>,
     incremental_state: Option<String>,
 }
@@ -3452,9 +3497,14 @@ impl<'a> ActionBuilder<'a> {
             invocation,
             store_root: NIX_STORE_ROOT,
             mappings,
-            aliases: PathAliases::default(),
+            aliases: Rc::default(),
             context,
         }
+    }
+
+    fn resolving_through(mut self, aliases: &Rc<PathAliases>) -> Self {
+        self.aliases = Rc::clone(aliases);
+        self
     }
 
     fn linked_by(mut self, linker: Option<LinkerIdentity>) -> Self {

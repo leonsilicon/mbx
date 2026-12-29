@@ -124,6 +124,84 @@ fn dependency_search_paths_preserve_aliases_and_missing_suffixes() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_shared_path_memo_changes_no_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let profile = root.join("profile");
+    let unit = |name: &str| profile.join("build").join(name).join("id/out");
+    for name in ["first", "third"] {
+        std::fs::create_dir_all(unit(name)).unwrap();
+        std::fs::write(unit(name).join("libdep.rmeta"), name).unwrap();
+    }
+    std::os::unix::fs::symlink("first", profile.join("build/second")).unwrap();
+    std::fs::write(root.join("lib.rs"), "").unwrap();
+    let mut arguments = args(&[
+        "--crate-name=helper",
+        "--crate-type=lib",
+        "--emit=dep-info,metadata",
+        "--out-dir=profile/build/helper/id/out",
+    ]);
+    for name in ["first", "second", "third", "missing"] {
+        arguments.push(format!("-Ldependency={}", unit(name).display()).into());
+    }
+    let externs = [unit("second"), unit("third")].map(|unit| unit.join("libdep.rmeta"));
+    for (index, path) in externs.iter().enumerate() {
+        arguments.push(format!("--extern=dep{index}={}", path.display()).into());
+    }
+    arguments.push("lib.rs".into());
+    let invocation = RustcInvocation::parse(&arguments).unwrap();
+    let dep_info = RustcDepInfo::parse("out.d: lib.rs\n").unwrap();
+    let discovered = invocation.discover_inputs(&dep_info, &root).unwrap();
+    let base = ActionContext {
+        working_dir: root.clone(),
+        path_mappings: vec![
+            PathMapping::new(&profile, "profile"),
+            PathMapping::new(&root, "workspace"),
+        ],
+        ..context(&[])
+    };
+    let mut full = base.clone();
+    discovered.clone().apply_to(&mut full).unwrap();
+
+    let aliases = Rc::default();
+    let keys = |aliases: &Rc<PathAliases>| {
+        (
+            invocation
+                .action_with_aliases(full.clone(), None, None, aliases)
+                .unwrap()
+                .bytes,
+            invocation
+                .invocation_digest_with_aliases(&base, aliases)
+                .unwrap(),
+            invocation
+                .prediction_with_aliases(&base, &discovered, aliases)
+                .unwrap(),
+        )
+    };
+    let shared = keys(&aliases);
+    assert_eq!(
+        shared,
+        (
+            invocation.action(full.clone()).unwrap().bytes,
+            invocation.invocation_digest(&base).unwrap(),
+            invocation.prediction(&base, &discovered).unwrap(),
+        )
+    );
+    assert_eq!(shared, keys(&aliases), "a filled memo answers the same");
+
+    // A new memo sees a link that has moved since, as a key built after a wait
+    // or a compiler run has to.
+    std::fs::remove_file(profile.join("build/second")).unwrap();
+    std::os::unix::fs::symlink("third", profile.join("build/second")).unwrap();
+    assert_ne!(
+        shared.1,
+        invocation.invocation_digest(&base).unwrap(),
+        "a fresh memo resolves the link again"
+    );
+}
+
 fn args(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
 }
