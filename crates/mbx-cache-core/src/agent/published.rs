@@ -99,7 +99,8 @@ mod tests {
             invocation: CacheDigest::blake3(invocation.as_bytes()),
             action: CacheDigest::blake3(format!("{invocation} {payload}").as_bytes()),
             adapter: "rustc".into(),
-            payload: payload.into(),
+            // A payload is JSON, here a string.
+            payload: format!("{payload:?}"),
         }
     }
 
