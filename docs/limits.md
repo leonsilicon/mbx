@@ -355,7 +355,8 @@ such as `gcc-15`. On Linux and macOS, mbx also models
 `-C link-arg=-fuse-ld=<name>`: it resolves the `ld.<name>` the driver would
 run, or takes an absolute path as given, and puts that linker's path and
 version into the key. [Managed linkers](/linkers) route native links this way,
-so those links stay cacheable.
+so those links stay cacheable. A library is compiled without the linker, so its key
+leaves a `-C linker` override out.
 
 By default, rustc on `x86_64-unknown-linux-gnu` (1.90 and later) tells `cc` to
 use the LLD it bundles, which the compiler's identity covers. On other Linux

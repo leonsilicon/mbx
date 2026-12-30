@@ -3581,10 +3581,18 @@ impl<'a> ActionBuilder<'a> {
 
     fn invocation_descriptor(&self) -> Result<InvocationDescriptor, BypassReason> {
         self.validate_mappings()?;
+        // Cargo passes a configured linker to every crate, and as an absolute
+        // path for a cross toolchain below the home folder. An rlib never
+        // reaches it, so the path would only keep machines from sharing one.
+        let links_nothing = self.invocation.link_output == LinkOutput::Library;
         let mut arguments = self
             .invocation
             .arguments
             .iter()
+            .filter(|argument| {
+                !(links_nothing
+                    && matches!(argument, Argument::Plain(value) if value.starts_with("--codegen=linker=")))
+            })
             .map(|argument| self.normalize_argument(argument))
             .collect::<Result<Vec<_>, _>>()?;
         // The profile placeholder hides a directory name that remains literal

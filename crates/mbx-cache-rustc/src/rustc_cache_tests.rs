@@ -4671,6 +4671,36 @@ fn an_explicit_linker_is_inert_for_a_library() {
     }
 }
 
+/// Two machines that keep the same cross toolchain below different home
+/// folders share an rlib, but not a program that the linker made.
+#[test]
+fn the_linker_is_no_part_of_a_librarys_key() {
+    let context = context(&[]);
+    let digest = |crate_type: &str, linker: Option<&str>| {
+        let mut values = vec![crate_type, "--emit=dep-info,metadata,link"];
+        values.extend(linker);
+        values.push("src/lib.rs");
+        RustcInvocation::parse_with(&args(&values), native_links())
+            .unwrap()
+            .invocation_digest(&context)
+            .unwrap()
+    };
+    let one = Some("-Clinker=/home/one/ndk/bin/clang");
+    let two = Some("-Clinker=/home/two/ndk/bin/clang");
+    assert_eq!(
+        digest("--crate-type=rlib", one),
+        digest("--crate-type=rlib", two)
+    );
+    assert_eq!(
+        digest("--crate-type=rlib", one),
+        digest("--crate-type=rlib", None)
+    );
+    assert_ne!(
+        digest("--crate-type=bin", one),
+        digest("--crate-type=bin", two)
+    );
+}
+
 /// `-Clinker-flavor` only matters to a real link, so an rlib or a metadata-only
 /// check stays cacheable while every linking output still bypasses.
 #[test]
