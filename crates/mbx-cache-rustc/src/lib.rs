@@ -2238,6 +2238,32 @@ impl<'a> Parser<'a> {
                     Some(_) => Err(BypassReason::UnknownFlag(format!("-Z{option}"))),
                 };
             }
+            // Decides which function bodies rustc offers to other crates on
+            // its own, so it changes the rmeta and the code. The threshold is
+            // a number of MIR statements. The exact spelling stays in the key.
+            if name == "cross-crate-inline-threshold" {
+                return match value {
+                    Some(threshold)
+                        if matches!(
+                            threshold,
+                            "y" | "yes"
+                                | "on"
+                                | "true"
+                                | "always"
+                                | "n"
+                                | "no"
+                                | "off"
+                                | "false"
+                                | "never"
+                        ) || threshold.parse::<usize>().is_ok() =>
+                    {
+                        self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                        Ok(())
+                    }
+                    None | Some("") => Err(BypassReason::MissingValue(format!("-Z{name}"))),
+                    Some(_) => Err(BypassReason::UnknownFlag(format!("-Z{option}"))),
+                };
+            }
             // A later entry for the same pass wins, and so does a later flag,
             // so the list is kept verbatim and in order.
             if name == "mir-enable-passes" {
