@@ -1,12 +1,13 @@
 //! Store inspection and garbage collection.
 //!
-//! The store holds six trees: `cas/v1` for content-addressed objects,
+//! The store holds seven trees: `cas/v1` for content-addressed objects,
 //! `action-results/v1` for the results that reference them, `task-manifests/v1`
-//! for the prediction index, `checkouts/v1` for the checkouts that have built
-//! each identity, `build-receipts/v1` for exact completed build closures, and
+//! for the prediction index, `predictions/v1` for the predictions of running and
+//! recent builds, `checkouts/v1` for the checkouts that have built each identity, `build-receipts/v1` for exact completed build closures, and
 //! `sessions/v1` for per-build event streams. Only the first two are collected
 //! for size; receipts are small, checkout records expire with their checkout
-//! claims, a manifest goes once no live checkout claims its identity, and
+//! claims, a manifest goes once no live checkout claims its identity, a
+//! prediction published on its own goes days after it was written, and
 //! session streams are bounded by age and count because they are history
 //! rather than cache content.
 
@@ -60,6 +61,12 @@ const SESSION_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// names it, and the collector has to leave that one for the build it was
 /// written for.
 const TASK_MANIFEST_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a prediction published on its own is kept after it was written.
+///
+/// It serves builds that run beside the one that wrote it, or soon after under
+/// another lockfile. By the time a sweep removes it, a task manifest has had it
+/// for days.
+const PUBLISHED_PREDICTION_RETENTION: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 const MAX_SESSIONS: usize = 256;
 
 /// Limits on finished session event files. `None` disables a limit.
@@ -1587,12 +1594,46 @@ fn prune_manifest_records(store: &Path, live: &BTreeSet<String>, root: &Path, su
     }
 }
 
+/// Drop the predictions published on their own that nobody has written for
+/// [`PUBLISHED_PREDICTION_RETENTION`], and what stopped writers left.
+///
+/// Each write replaces the file, so one removed as a build writes it anew only
+/// costs that build's prediction for other lockfiles. They are not counted in
+/// what a sweep frees.
+fn prune_published_predictions(store: &Path) {
+    let list = |directory: &Path| {
+        read_dir_or_empty(directory).unwrap_or_else(|error| {
+            log::warn!("could not list {}: {error}", directory.display());
+            Vec::new()
+        })
+    };
+    for shard in list(&mbx_cache_core::published_prediction_dir(store)) {
+        if !shard.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        // The directories stay: a build may be about to write into one, and
+        // there are 256 at most.
+        for entry in list(&shard.path()) {
+            let expired = entry.metadata().is_ok_and(|metadata| {
+                metadata.is_file() && is_older_than(&metadata, PUBLISHED_PREDICTION_RETENTION)
+            });
+            if expired {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 fn task_manifest_is_idle(metadata: &std::fs::Metadata) -> bool {
+    is_older_than(metadata, TASK_MANIFEST_GRACE)
+}
+
+fn is_older_than(metadata: &std::fs::Metadata, limit: Duration) -> bool {
     metadata
         .modified()
         .ok()
         .and_then(|at| SystemTime::now().duration_since(at).ok())
-        .is_some_and(|age| age > TASK_MANIFEST_GRACE)
+        .is_some_and(|age| age > limit)
 }
 
 /// The lock on a task manifest, if nothing else holds it.
@@ -2660,6 +2701,9 @@ fn collect(
     let manifests = prune_task_manifests(store, &checkouts.live_identities, dry_run);
     outcome.removed_task_manifests += manifests.removed_manifests;
     outcome.removed_bytes += manifests.removed_bytes;
+    if !dry_run {
+        prune_published_predictions(store);
+    }
 
     let mut virtually_removed = already_removed;
     if live_bytes > max_bytes && (export_run_active || export_lock_probe_failed) {

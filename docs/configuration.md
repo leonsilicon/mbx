@@ -236,6 +236,12 @@ prefetch hints and writes a new manifest. `mbx gc --dry-run` reports them as
 unclaimed task manifests, and `mbx gc --json` as
 `action_store.removed_task_manifests`.
 
+A build also writes each prediction to a file of its own as soon as the unit is
+stored, so that builds under another lockfile find it before this one ends.
+Those files are outside the budget too, and `mbx gc` removes them three days
+after they were last written. A build with a remote cache neither writes nor
+reads them.
+
 One budget applies even when managed targets live on a different disk from the
 cache directory; free-space safeguards still operate per disk. Setting
 `gc.max_total_size = "none"` restores the

@@ -28,6 +28,7 @@ mod compilers;
 mod file_digest;
 mod manifest;
 mod prefetch;
+mod published;
 mod stats;
 mod wire;
 
@@ -39,6 +40,7 @@ pub use compilers::{
 use prefetch::prediction_prefetch_group;
 #[cfg(test)]
 pub(crate) use prefetch::select_prefetch_actions;
+pub use published::{published_prediction_dir, published_prediction_path};
 
 pub use file_digest::{
     FileDigestCache, FileDigestResolution, FileDigestScope, FileIdentity, FileObjectIdentity,
@@ -458,6 +460,9 @@ pub struct CacheAgent {
     /// The indexes of the store's newest manifests, read when a task first lacks a
     /// prediction. See [`Self::borrowed_prediction`].
     lenders: Arc<tokio::sync::OnceCell<Arc<borrowed::Lenders>>>,
+    /// What any build has published, as it published it, for an invocation that
+    /// no manifest has a prediction for.
+    published: Arc<published::PublishedPredictions>,
     next_task_run: Arc<AtomicU64>,
     manifest_write_lock: Arc<Mutex<()>>,
     remote: Option<Arc<RemoteCacheClient>>,
@@ -1139,6 +1144,7 @@ impl CacheAgent {
             task_actions: Arc::new(Mutex::new(BTreeMap::new())),
             task_fallbacks: Arc::new(Mutex::new(BTreeMap::new())),
             lenders: Arc::new(tokio::sync::OnceCell::new()),
+            published: Arc::new(published::PublishedPredictions::new(&cache_dir)),
             next_task_run: Arc::new(AtomicU64::new(0)),
             manifest_write_lock: Arc::new(Mutex::new(())),
             remote,
@@ -2871,7 +2877,7 @@ impl CacheAgent {
                 self.find_action_prediction(&task, &invocation).await
             }
             AgentRequest::RecordActionPrediction { task, prediction } => {
-                self.record_action_prediction(&task, prediction)
+                self.publish_action_prediction(&task, prediction).await
             }
             AgentRequest::FindExecutableIdentity {
                 executable,
@@ -3954,13 +3960,28 @@ impl CacheAgent {
         }
         let prediction = match prediction {
             Some(prediction) => Some(prediction),
-            None => self.borrowed_prediction(&manifest, invocation).await,
+            None if self.shares_predictions(&manifest) => {
+                match self.borrowed_prediction(invocation).await {
+                    Some(prediction) => Some(prediction),
+                    None => self.published_prediction(invocation).await,
+                }
+            }
+            None => None,
         };
         Ok(AgentResponse::ActionPrediction { prediction })
     }
 
+    /// Whether `task` uses the predictions of other tasks, and offers them its
+    /// own before its build ends.
+    ///
+    /// Only for a task that was offered fallbacks, and only without a remote,
+    /// which has to know where each prediction came from.
+    fn shares_predictions(&self, task: &str) -> bool {
+        self.remote.is_none() && self.task_fallbacks.lock().unwrap().contains_key(task)
+    }
+
     /// The prediction another lockfile's builds recorded for an invocation that
-    /// `task` has none for.
+    /// a task has none for.
     ///
     /// A lockfile changes whenever a workspace crate gains a dependency, and each
     /// state has a manifest of its own, so checkouts a commit apart would compile
@@ -3969,16 +3990,8 @@ impl CacheAgent {
     /// files to hash, so one from another manifest can cost a lookup but never
     /// restore a wrong result. A unit that uses one records it for its own task.
     ///
-    /// Only for a task that was offered fallbacks, and only without a remote,
-    /// which has to know where each prediction came from.
-    async fn borrowed_prediction(
-        &self,
-        task: &str,
-        invocation: &CacheDigest,
-    ) -> Option<ActionPrediction> {
-        if self.remote.is_some() || !self.task_fallbacks.lock().unwrap().contains_key(task) {
-            return None;
-        }
+    /// Only for a task that [shares its predictions](Self::shares_predictions).
+    async fn borrowed_prediction(&self, invocation: &CacheDigest) -> Option<ActionPrediction> {
         let lenders = self
             .lenders
             .get_or_try_init(|| async {
@@ -3998,6 +4011,50 @@ impl CacheAgent {
         tokio::task::spawn_blocking(move || lenders.find(&invocation))
             .await
             .ok()?
+    }
+
+    /// The prediction a build published for an invocation that no manifest had
+    /// one for when this build looked: from a build still running, or one that
+    /// has ended since this one chose its lenders. As sound as a borrowed one.
+    async fn published_prediction(&self, invocation: &CacheDigest) -> Option<ActionPrediction> {
+        let published = self.published.clone();
+        let invocation = invocation.clone();
+        tokio::task::spawn_blocking(move || published.find(&invocation))
+            .await
+            .ok()?
+    }
+
+    /// Record a prediction for its task, and let other builds use it right away.
+    ///
+    /// One that the task already had is left alone: a manifest has it, which is
+    /// where the others find it.
+    async fn publish_action_prediction(
+        &self,
+        task: &str,
+        prediction: ActionPrediction,
+    ) -> Result<AgentResponse> {
+        let manifest = {
+            let tasks = self.task_actions.lock().unwrap();
+            tasks
+                .get(task)
+                .filter(|state| state.predictions.get(&prediction.invocation) != Some(&prediction))
+                .map(|state| state.manifest.clone())
+        };
+        let shared = manifest
+            .filter(|manifest| self.shares_predictions(manifest))
+            .map(|_| prediction.clone());
+        let response = self.record_action_prediction(task, prediction)?;
+        if let Some(prediction) = shared {
+            let published = self.published.clone();
+            // Awaited, so that it is there once the unit's wrapper has its
+            // answer. Its own task has it either way.
+            match tokio::task::spawn_blocking(move || published.write(&prediction)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => debug!("a prediction was not published: {error:#}"),
+                Err(error) => debug!("a prediction was not published: {error}"),
+            }
+        }
+        Ok(response)
     }
 
     fn record_action_prediction(

@@ -2129,6 +2129,155 @@ async fn a_prediction_missing_from_a_manifest_is_borrowed_from_another_lockfile(
     assert!(manifest.predictions.contains(&second));
 }
 
+async fn find_prediction(agent: &CacheAgent, run: &str, label: &str) -> Option<ActionPrediction> {
+    match agent
+        .respond(AgentRequest::FindActionPrediction {
+            task: run.to_string(),
+            invocation: CacheDigest::blake3(label.as_bytes()),
+        })
+        .await
+    {
+        AgentResponse::ActionPrediction { prediction } => prediction,
+        response => panic!("unexpected response: {response:?}"),
+    }
+}
+
+async fn publish_prediction(agent: &CacheAgent, run: &str, prediction: &ActionPrediction) {
+    let response = agent
+        .respond(AgentRequest::RecordActionPrediction {
+            task: run.to_string(),
+            prediction: prediction.clone(),
+        })
+        .await;
+    assert!(
+        matches!(response, AgentResponse::ActionPredictionRecorded),
+        "{response:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_running_builds_prediction_is_found_under_another_lockfile() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let (one, two) = ("a".repeat(64), "b".repeat(64));
+    let begin = async |task: &str| {
+        let agent = CacheAgent::new(&cache, "test-version");
+        agent.register_task_fallbacks(task, Vec::new).unwrap();
+        let run = agent.begin_task(task).await.unwrap();
+        (agent, run)
+    };
+    let (writer, writing) = begin(&one).await;
+    let (reader, reading) = begin(&two).await;
+    // The reader has now chosen which manifests it borrows from: none.
+    assert_eq!(find_prediction(&reader, &reading, "unit").await, None);
+
+    let unit = seeded_predictions(&["unit"]).remove(0);
+    publish_prediction(&writer, &writing, &unit).await;
+    // Neither build has ended, so no manifest has it.
+    assert!(writer.load_task_manifest(&one).unwrap().is_none());
+    assert_eq!(
+        find_prediction(&reader, &reading, "unit").await,
+        Some(unit.clone())
+    );
+
+    // A newer one replaces it.
+    let mut moved = unit.clone();
+    moved.action = CacheDigest::blake3(b"another action");
+    publish_prediction(&writer, &writing, &moved).await;
+    assert_eq!(
+        find_prediction(&reader, &reading, "unit").await,
+        Some(moved)
+    );
+
+    // What the reader's own task has recorded comes first.
+    publish_prediction(&reader, &reading, &unit).await;
+    assert_eq!(find_prediction(&reader, &reading, "unit").await, Some(unit));
+}
+
+#[tokio::test]
+async fn a_manifests_prediction_is_preferred_to_a_published_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let current = "b".repeat(64);
+    let lent = seeded_predictions(&["unit"]).remove(0);
+    let mut published = lent.clone();
+    published.action = CacheDigest::blake3(b"another action");
+    let agent = CacheAgent::new(&cache, "test-version");
+    // A manifest of its own keeps the task from adopting the other one.
+    for (task, predictions) in [
+        (current.clone(), seeded_predictions(&["own"])),
+        ("a".repeat(64), vec![lent.clone()]),
+    ] {
+        agent
+            .persist_task_manifest(&TaskActionManifest {
+                version: TASK_ACTION_MANIFEST_VERSION,
+                task,
+                predictions,
+            })
+            .unwrap();
+    }
+    agent.published.write(&published).unwrap();
+    agent.register_task_fallbacks(&current, Vec::new).unwrap();
+    let run = agent.begin_task(&current).await.unwrap();
+    assert_eq!(find_prediction(&agent, &run, "unit").await, Some(lent));
+}
+
+#[tokio::test]
+async fn a_prediction_the_task_already_has_is_not_published_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let task = "a".repeat(64);
+    let known = seeded_predictions(&["known"]).remove(0);
+    let agent = CacheAgent::new(&cache, "test-version");
+    agent
+        .persist_task_manifest(&TaskActionManifest {
+            version: TASK_ACTION_MANIFEST_VERSION,
+            task: task.clone(),
+            predictions: vec![known.clone()],
+        })
+        .unwrap();
+    agent.register_task_fallbacks(&task, Vec::new).unwrap();
+    let run = agent.begin_task(&task).await.unwrap();
+    publish_prediction(&agent, &run, &known).await;
+    assert_eq!(agent.published.find(&known.invocation), None);
+
+    let mut changed = known.clone();
+    changed.action = CacheDigest::blake3(b"another action");
+    publish_prediction(&agent, &run, &changed).await;
+    assert_eq!(agent.published.find(&known.invocation), Some(changed));
+}
+
+#[tokio::test]
+async fn predictions_are_only_published_and_found_by_tasks_that_share_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let task = "a".repeat(64);
+    let unit = seeded_predictions(&["unit"]).remove(0);
+
+    // Nobody offered this task fallbacks.
+    let alone = CacheAgent::new(&cache, "test-version");
+    let alone_run = alone.begin_task(&task).await.unwrap();
+    publish_prediction(&alone, &alone_run, &unit).await;
+    assert!(!crate::published_prediction_dir(&cache).exists());
+
+    // A remote has to know where each prediction came from.
+    let mut server = mockito::Server::new_async().await;
+    let _missing = server
+        .mock("GET", mockito::Matcher::Any)
+        .with_status(404)
+        .create_async()
+        .await;
+    let remote = remote_agent(&server, cache.clone(), RemoteCacheMode::ReadOnly);
+    remote.register_task_fallbacks(&task, Vec::new).unwrap();
+    let run = remote.begin_task(&task).await.unwrap();
+    publish_prediction(&remote, &run, &unit).await;
+    assert!(!crate::published_prediction_dir(&cache).exists());
+    let other = seeded_predictions(&["other"]).remove(0);
+    remote.published.write(&other).unwrap();
+    assert_eq!(find_prediction(&remote, &run, "other").await, None);
+    assert_eq!(find_prediction(&alone, &alone_run, "other").await, None);
+}
+
 #[tokio::test]
 async fn an_unpublished_locally_inherited_fallback_is_withheld_from_its_new_identity() {
     let directory = tempfile::tempdir().unwrap();

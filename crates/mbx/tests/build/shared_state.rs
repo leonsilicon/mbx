@@ -1305,8 +1305,8 @@ pub(super) fn convlib_outputs(project: &Path, extension: &str) -> BTreeMap<Strin
     .collect()
 }
 
-/// Forget every prediction of `krate`'s compilations, in the task manifests
-/// and in the flight records they left, so its next build cannot look its
+/// Forget every prediction of `krate`'s compilations, in the task manifests, in
+/// the files published for other lockfiles and in the flight records they left, so its next build cannot look its
 /// result up first. Returns how many manifest predictions went.
 pub(super) fn forget_predictions_of(store: &Path, krate: &str) -> usize {
     let mut forgotten = Vec::new();
@@ -1332,6 +1332,15 @@ pub(super) fn forget_predictions_of(store: &Path, krate: &str) -> usize {
             !names_crate
         });
         mbx_cache_core::write_task_manifest(&store.join("actions"), &manifest).unwrap();
+    }
+    let published = mbx_cache_core::published_prediction_dir(&store.join("actions"));
+    if published.exists() {
+        for prediction in find_files(&published, |_| true) {
+            let name = prediction.file_name().unwrap().to_str().unwrap();
+            if forgotten.iter().any(|hash| name == hash) {
+                std::fs::remove_file(&prediction).unwrap();
+            }
+        }
     }
     let flights = store.join("scheduler/inflight");
     if flights.exists() {

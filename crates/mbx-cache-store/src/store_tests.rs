@@ -3289,6 +3289,37 @@ fn write_manifest_aged(store: &Path, identity: &str, bytes: usize, age: Duration
 }
 
 #[test]
+fn drops_published_predictions_once_they_are_old() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let day = Duration::from_secs(24 * 60 * 60);
+    let write = |name: &str, age: Duration| {
+        let path = mbx_cache_core::published_prediction_path(
+            &store,
+            &CacheDigest::blake3(name.as_bytes()),
+        )
+        .unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{}").unwrap();
+        crate::filetime_compat::set_file_mtime(
+            &path,
+            filetime::FileTime::from_system_time(SystemTime::now() - age),
+        )
+        .unwrap();
+        path
+    };
+    let recent = write("recent", day);
+    let old = write("old", 5 * day);
+
+    gc_dry_run(&store, u64::MAX).unwrap();
+    assert!(old.exists(), "a preview removes nothing");
+
+    gc(&store, u64::MAX).unwrap();
+    assert!(recent.exists());
+    assert!(!old.exists());
+}
+
+#[test]
 fn drops_manifests_and_locks_no_checkout_claims() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path().join("store");

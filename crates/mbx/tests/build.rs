@@ -2727,6 +2727,7 @@ fn a_changed_environment_value_keeps_private_state_without_a_prediction() {
     // The churn records stay; the predictions go, including any that finished
     // dependency flights left behind.
     std::fs::remove_dir_all(store.path().join("actions/task-manifests/v1")).unwrap();
+    std::fs::remove_dir_all(store.path().join("actions/predictions/v1")).unwrap();
     let flights = find_files(store.path(), |path| {
         path.extension()
             .is_some_and(|extension| extension == "prediction")
