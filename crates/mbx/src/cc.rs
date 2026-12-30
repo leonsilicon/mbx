@@ -326,7 +326,10 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         .collect::<Vec<_>>();
     let input_snapshots =
         crate::util::snapshot_compiler_inputs(required_inputs.iter().map(PathBuf::as_path), None);
-    let demand = crate::scheduler::Demand::new(&compilation_name(&invocation), false);
+    let mut demand = crate::scheduler::Demand::new(&compilation_name(&invocation), false);
+    if invocation.language() == CcLanguage::C {
+        demand = demand.light();
+    }
     let permit = crate::scheduler::pool().and_then(|pool| pool.admit(&demand));
     let started = Instant::now();
     let compilation_started = SystemTime::now();

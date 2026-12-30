@@ -211,7 +211,7 @@ dead waiters record identity, resources, and wait age. A request gated before it
 joins the queue records a `gated` event when its gate reason changes, rather than
 on every retry. A dequeue records that reason too, so continued gating does not
 repeat it. Request arrival time survives requeues. Admissions include the
-ordered/passing rule, free resources in each scope, and the oldest overtaken
+ordered/passing/light rule, free resources in each scope, and the oldest overtaken
 waiters with exception reasons or the actual CPU/memory slack bounds (legacy
 scalar checks include their permit size). Events are collected while admission
 is locked, then encoded and appended after the registrar is released. Concurrent
@@ -266,6 +266,16 @@ waits on its own build or container limit, the existing rule already lets
 other builds or containers start, which can rarely delay the waiting request
 after a pass. Cancelling a waiter or killing its process releases its queue
 position.
+
+Small C compiles do not have to wait for all of that. When the pool is full,
+up to two of them run beside it, on top of its budgets, so a build script that
+compiles a C library is not stuck behind crates that take far longer. There is
+one such permit for every four cores of the pool, two at most, and none in a
+pool of fewer than four. A C file uses one only while at least 1 GiB of memory is
+available, no reservation holds it back, its build has a job to spare, and it
+has never been measured taking more than one unmeasured compile's share of
+memory. C++ files, low-priority builds and work inside a reservation wait as
+usual.
 
 Several builds at once can queue hundreds of requests, most of them for work
 that takes tens of milliseconds, such as the C files a build script compiles.

@@ -291,6 +291,7 @@ fn a_dead_holders_lease_is_reclaimed() {
         &stale,
         serde_json::to_vec(&Lease {
             executable: false,
+            light: false,
             reservation: false,
             name: None,
             mode_key: None,
@@ -2996,6 +2997,7 @@ fn sim_request(
 fn sim_lease(record: &Waiting) -> Lease {
     Lease {
         executable: false,
+        light: false,
         reservation: false,
         version: LEASE_VERSION,
         name: None,
@@ -4024,6 +4026,155 @@ fn a_second_copy_starts_when_the_first_ends_unmeasured() {
     let second = refused_second_copy(dir.path());
     drop(held);
     second.join().unwrap();
+}
+
+/// One attempt to admit `demand`, as a compilation makes them.
+fn attempt(pool: &Pool, demand: &Demand, state: &mut AdmissionState) -> Option<Permit> {
+    let plan = pool.demand_vector(demand);
+    pool.try_admit_state(plan.resources, plan.weight, None, state, Some(demand))
+        .unwrap()
+}
+
+fn crate_compile() -> Demand {
+    Demand::new("crate", false).with_link_profile(&[])
+}
+
+fn c_compile(source: &str) -> Demand {
+    Demand::new(&format!("cc:{source}"), false).light()
+}
+
+/// Every permit of `pool`, held by compilations of crates.
+fn fill(pool: &Pool) -> Vec<Permit> {
+    (0..pool.capacity)
+        .map(|_| {
+            attempt(pool, &crate_compile(), &mut AdmissionState::new(0)).expect("a free permit")
+        })
+        .collect()
+}
+
+#[test]
+fn c_compiles_run_beside_a_full_pool_but_only_a_few() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 100);
+    let mut full = fill(&pool);
+    // Even past a crate that has been waiting for longer.
+    let mut waiting = AdmissionState::new(0);
+    assert!(attempt(&pool, &crate_compile(), &mut waiting).is_none());
+
+    let light: Vec<_> = ["a.c", "b.c"]
+        .iter()
+        .map(|source| {
+            attempt(&pool, &c_compile(source), &mut AdmissionState::new(0)).expect("a light permit")
+        })
+        .collect();
+    let log = std::fs::read_to_string(dir.path().join("decisions.jsonl")).unwrap();
+    assert_eq!(log.matches(r#""rule":"light""#).count(), 2, "{log}");
+
+    let mut third = AdmissionState::new(0);
+    assert!(attempt(&pool, &c_compile("c.c"), &mut third).is_none());
+    // It asks again when a permit is released, however long the queue.
+    let outlook = third.outlook.as_ref().unwrap();
+    assert!(outlook.passes);
+    assert!(outlook.queued <= LIGHT_QUEUE);
+    drop(third);
+
+    // They hold nothing of the pool: the crate gets the first free permit.
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    assert_eq!(live.iter().filter(|lease| lease.light).count(), 2);
+    assert_eq!(
+        scope_used(live.iter()),
+        Resources {
+            cpu: 8,
+            memory_bytes: 800
+        }
+    );
+    full.pop();
+    assert!(attempt(&pool, &crate_compile(), &mut waiting).is_some());
+    drop(light);
+}
+
+#[test]
+fn a_c_compile_uses_the_pool_while_it_has_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 100);
+    let _permit = attempt(&pool, &c_compile("a.c"), &mut AdmissionState::new(0)).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    assert!(!live[0].light);
+    assert_eq!(
+        live[0].resources(),
+        Resources {
+            cpu: 1,
+            memory_bytes: 100
+        }
+    );
+}
+
+#[test]
+fn a_waiting_c_compile_starts_when_a_light_permit_is_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 4, 100);
+    let _full = fill(&pool);
+    let light = attempt(&pool, &c_compile("a.c"), &mut AdmissionState::new(0)).unwrap();
+    let path = dir.path().to_path_buf();
+    let waiter = std::thread::spawn(move || {
+        let pool = pool_at(&path, 4, 100);
+        pool.admit_unless_held(&c_compile("b.c"), None).is_some()
+    });
+    let waiters = dir.path().join(WAITERS_DIR);
+    wait_until("the second C compile to queue", || {
+        std::fs::read_dir(&waiters).is_ok_and(|mut entries| entries.next().is_some())
+    });
+    drop(light);
+    assert!(waiter.join().unwrap());
+}
+
+#[test]
+fn light_permits_are_only_for_small_c_compiles_on_a_pool_with_room_for_them() {
+    let refused = |pool: &Pool, demand: &Demand| {
+        let _full = fill(pool);
+        attempt(pool, demand, &mut AdmissionState::new(0)).is_none()
+    };
+    let with = |capacity: u64, change: fn(&mut Pool)| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pool = pool_at(dir.path(), capacity, 100);
+        change(&mut pool);
+        (dir, pool)
+    };
+    let c = c_compile("a.c");
+
+    let (_dir, pool) = with(4, |_| {});
+    assert!(!refused(&pool, &c));
+    // C++ is not marked.
+    assert!(refused(&pool, &Demand::new("cc:a.cc", false)));
+    // It once took more than a permit's share of memory.
+    pool.record_peak(&c.name, 250, false).unwrap();
+    assert!(refused(&pool, &c));
+
+    let (_dir, small) = with(3, |_| {});
+    assert!(refused(&small, &c));
+    let (_dir, low) = with(8, |pool| pool.priority = SchedulerPriority::Low);
+    assert!(refused(&low, &c));
+    let (_dir, short) = with(8, |pool| {
+        pool.available_memory = || Some(crate::util::Available::host(LIGHT_HEADROOM_BYTES - 1));
+    });
+    assert!(refused(&short, &c));
+    let (_dir, enough) = with(8, |pool| {
+        pool.available_memory = || Some(crate::util::Available::host(LIGHT_HEADROOM_BYTES));
+    });
+    assert!(!refused(&enough, &c));
+    // Its build has all the jobs it was given.
+    let (_dir, busy) = with(8, |pool| pool.build = Some(("build".into(), 8)));
+    assert!(refused(&busy, &c));
+}
+
+#[test]
+fn a_reservation_of_the_whole_pool_leaves_no_light_permits() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 100);
+    let _reserved = pool.try_admit(8, None).unwrap().unwrap();
+    let mut state = AdmissionState::new(0);
+    assert!(attempt(&pool, &c_compile("a.c"), &mut state).is_none());
+    assert!(state.held_back_by_reservation.is_some());
 }
 
 #[test]

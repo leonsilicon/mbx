@@ -270,6 +270,23 @@ const QUEUE_PASSES: u32 = 8;
 /// How often a request near the front of the queue lists the leases
 /// directory to see whether leases were released.
 const RELEASE_WATCH: Duration = POLL_INITIAL;
+/// How many small C compiles may run beside a full pool, machine-wide.
+///
+/// A build script that compiles C holds up every crate that waits for the
+/// library, and its files take tens of milliseconds each. Behind a queue of
+/// rustc processes that take seconds each, 243 s of such work once waited
+/// 5,796 s for permits. These permits are not part of the pool's budgets, so
+/// they take nothing from the requests that wait for those.
+const LIGHT_PERMITS: u64 = 2;
+/// The pool's cores for each of those permits, so that a pool too small to
+/// hide the extra process has none.
+const LIGHT_SHARE: u64 = 4;
+/// Memory that has to be available for one of them to start.
+const LIGHT_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
+/// The longest queue that one of these requests reckons with when it decides
+/// how often to ask: most of the requests in a longer one are not like it, and
+/// they do not ask for its permits.
+const LIGHT_QUEUE: usize = 32;
 /// Older requests one decision reads first; it reads twice as many each time
 /// they do not settle it.
 const QUEUE_READ: usize = 4;
@@ -338,6 +355,8 @@ pub(crate) struct Demand {
     executable: bool,
     /// Cargo's build scripts share one crate name across packages.
     build_script: bool,
+    /// A C compile, which may use one of the [`LIGHT_PERMITS`].
+    light: bool,
     /// Permits the process's threads need whatever its memory, or `None` for
     /// half the pool: a test harness sized to the machine that has not said
     /// how many threads it will really use.
@@ -380,6 +399,7 @@ impl Demand {
             links,
             executable: false,
             build_script: false,
+            light: false,
             threads: Some(1),
             learns_cpu: false,
             profile: None,
@@ -390,6 +410,14 @@ impl Demand {
             sibling_features: std::cell::Cell::new(None),
             per_test: None,
         }
+    }
+
+    /// One C source file, which a full pool may run beside its other work.
+    ///
+    /// Not for C++, whose templates can take as much time and memory as a crate.
+    pub(crate) fn light(mut self) -> Self {
+        self.light = true;
+        self
     }
 
     /// Remember links by code-generation profile and non-links by compile mode.
@@ -517,6 +545,7 @@ impl Demand {
             links: false,
             executable: false,
             build_script: false,
+            light: false,
             threads,
             learns_cpu: true,
             profile: None,
@@ -536,6 +565,7 @@ impl Demand {
             links: false,
             executable: false,
             build_script: false,
+            light: false,
             threads: Some(1),
             learns_cpu: true,
             profile: None,
@@ -672,6 +702,9 @@ struct Lease {
     /// The holder links a program, not a library that may share its name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     executable: bool,
+    /// Holds one of the [`LIGHT_PERMITS`], and nothing of the pool's budgets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    light: bool,
     weight: u64,
     #[serde(default)]
     cpu: Option<u64>,
@@ -1648,6 +1681,27 @@ fn build_fits(live: &[Lease], build: &Option<(String, u64)>, cpu: u64) -> bool {
             *capacity,
         )
     })
+}
+
+/// Whether one of `permits` light permits is free for `request`.
+///
+/// They come on top of the pool, but not of the jobs the build was given.
+fn light_permit_is_free(live: &[Lease], request: &Waiting, permits: u64) -> bool {
+    let held = live.iter().filter(|lease| lease.light).count() as u64;
+    held < permits
+        && request.build.as_ref().is_none_or(|(id, jobs)| {
+            let running = live
+                .iter()
+                .filter(|lease| lease.build_id.as_ref() == Some(id))
+                .fold(0_u64, |sum, lease| {
+                    sum.saturating_add(if lease.light {
+                        1
+                    } else {
+                        lease.resources().cpu
+                    })
+                });
+            running < *jobs
+        })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3933,6 +3987,24 @@ impl Pool {
         result
     }
 
+    /// How many light permits there are for this request, none for one that may
+    /// not use them.
+    ///
+    /// Low-priority work leaves them to the others, and a slice of the pool that
+    /// somebody reserved has none of its own. A C file that ever took more than
+    /// one permit's share of memory is remembered, and is no longer light.
+    fn light_permits(&self, demand: &Demand, resources: Resources, request: &Waiting) -> u64 {
+        if !demand.light
+            || self.scope.is_some()
+            || self.priority == SchedulerPriority::Low
+            || resources.cpu > 1
+            || resources.memory_bytes > self.bytes_per_permit
+        {
+            return 0;
+        }
+        (self.capacity.min(request.domain_budget().cpu) / LIGHT_SHARE).min(LIGHT_PERMITS)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_admit_inner(
         &self,
@@ -4122,17 +4194,50 @@ impl Pool {
                 reading.saturating_mul(2)
             };
         };
+        let light = demand.map_or(0, |demand| self.light_permits(demand, resources, &request));
+        // The gates above have passed, so the machine is not short of memory
+        // that a running compiler would return. What the pool has promised says
+        // little about what is free, so that is asked instead.
+        if decision == AdmissionDecision::Waiting
+            && light > 0
+            && state.held_back_by_reservation.is_none()
+            && light_permit_is_free(&live, &request, light)
+            && (self.bytes_per_permit == 0
+                || (self.available_memory)()
+                    .is_none_or(|available| available.bytes >= LIGHT_HEADROOM_BYTES))
+        {
+            let permit = self.grant(&leases, Resources::default(), weight, demand, true)?;
+            self.admitted_event(
+                &request,
+                &live,
+                decision,
+                decisions::Trace::default(),
+                events,
+            );
+            state.queued = None;
+            state.last_gate = None;
+            // It counts for the pace at which work resumes after pressure.
+            if let Some((path, state)) = pressure_state.as_ref().zip(pressure.as_mut()) {
+                state.last_admission_ms = Some(now);
+                let _ = crate::pressure::save(path, state);
+            }
+            return Ok(Some(permit));
+        }
         if decision == AdmissionDecision::Waiting {
             let (ahead, blockers) = waiting.turn(&live, &request, Some(self), events)?;
             let used = scope_used(live.iter());
             let charge = request.resources();
-            let passes = budget.fits(used, charge)
-                && waiting
-                    .oldest(reading)
-                    .find(|older| {
-                        older.ticket < ticket && older_exception(&live, older, &request).is_none()
-                    })
-                    .is_some_and(|oldest| !budget.fits(used, oldest.resources()));
+            // A light request also passes with the next light permit, whoever
+            // is ahead of it.
+            let passes = light > 0
+                || budget.fits(used, charge)
+                    && waiting
+                        .oldest(reading)
+                        .find(|older| {
+                            older.ticket < ticket
+                                && older_exception(&live, older, &request).is_none()
+                        })
+                        .is_some_and(|oldest| !budget.fits(used, oldest.resources()));
             let room = [
                 (charge.cpu > 0).then(|| budget.cpu.saturating_sub(used.cpu) / charge.cpu),
                 (budget.memory_bytes > 0 && charge.memory_bytes > 0).then(|| {
@@ -4146,7 +4251,11 @@ impl Pool {
             state.outlook = Some(Outlook {
                 ahead,
                 blockers,
-                queued: waiting.length,
+                queued: if light > 0 {
+                    waiting.length.min(LIGHT_QUEUE)
+                } else {
+                    waiting.length
+                },
                 passes,
                 room,
                 leases: leases.clone(),
@@ -4231,7 +4340,7 @@ impl Pool {
                 return Ok(None);
             }
         }
-        let permit = self.grant(&leases, resources, weight, demand)?;
+        let permit = self.grant(&leases, resources, weight, demand, false)?;
         if let Some(trace) = trace {
             self.admitted_event(&request, &live, decision, trace.into_inner(), events);
         }
@@ -4296,6 +4405,7 @@ impl Pool {
         resources: Resources,
         weight: u64,
         demand: Option<&Demand>,
+        light: bool,
     ) -> Result<Permit> {
         let lease = serde_json::to_vec(&Lease {
             name: demand.map(|d| d.name.clone()),
@@ -4307,6 +4417,7 @@ impl Pool {
             version: LEASE_VERSION,
             reservation: demand.is_none(),
             executable: demand.is_some_and(|d| d.executable),
+            light,
             cpu: Some(resources.cpu),
             memory_bytes: Some(resources.memory_bytes),
             weight,
@@ -6368,6 +6479,7 @@ fn scan_leases_named(leases: &Path) -> Result<(Vec<Lease>, Vec<std::ffi::OsStrin
                     version: LEASE_VERSION,
                     reservation: false,
                     executable: false,
+                    light: false,
                     weight: 1,
                     cpu: None,
                     memory_bytes: None,

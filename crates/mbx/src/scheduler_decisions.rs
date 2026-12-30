@@ -322,7 +322,8 @@ impl Pool {
             match decision {
                 AdmissionDecision::Ordered => "ordered",
                 AdmissionDecision::Passing => "passing",
-                AdmissionDecision::Waiting => unreachable!("only granted permits are logged"),
+                // Refused by the pool, and given one of the light permits.
+                AdmissionDecision::Waiting => "light",
             }
             .into(),
         );
@@ -348,6 +349,11 @@ impl Pool {
                 },
                 scope_used(live.iter().filter(|l| l.build_id.as_ref() == Some(id))),
             ));
+        }
+        if decision == AdmissionDecision::Waiting {
+            // It took nothing that a request in the queue waits for.
+            events.push(event);
+            return;
         }
         for waiter in &mut trace.overtook {
             waiter.waited_ms = waiter
@@ -704,6 +710,7 @@ mod tests {
         Lease {
             reservation: false,
             executable: false,
+            light: false,
             version: LEASE_VERSION,
             name: waiter.name.clone(),
             mode_key: waiter.mode_key.clone(),
