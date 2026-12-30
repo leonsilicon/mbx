@@ -5190,3 +5190,48 @@ fn configured_session_limits_and_live_lock_apply_to_real_and_dry_gc() {
         1
     );
 }
+
+#[test]
+fn a_recorded_action_without_a_result_does_not_stop_an_export() {
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let workspace = source.path().join("checkout");
+    let output = store_object(source.path(), b"compiled artifact");
+    let stored = store_result(
+        source.path(),
+        "stored action",
+        std::slice::from_ref(&output),
+    );
+    let lost_output = store_object(source.path(), b"lost artifact");
+    let lost = store_result(
+        source.path(),
+        "lost action",
+        std::slice::from_ref(&lost_output),
+    );
+    record_build_in_group(
+        source.path(),
+        &"d".repeat(64),
+        &workspace,
+        &[stored.clone(), lost.clone()],
+        Some("macbook"),
+    );
+    let actions = LocalActionCache::new(source.path());
+    std::fs::remove_file(actions.path_for(&lost).unwrap()).unwrap();
+
+    let archive = source.path().join("job.tar");
+    assert_eq!(
+        export_group(source.path(), "macbook", &archive)
+            .unwrap()
+            .actions,
+        1
+    );
+    assert_eq!(
+        import_archive(destination.path(), &archive)
+            .unwrap()
+            .actions,
+        1
+    );
+    let received = LocalActionCache::new(destination.path());
+    assert!(received.find(&stored).unwrap().is_some());
+    assert!(received.find(&lost).unwrap().is_none());
+}

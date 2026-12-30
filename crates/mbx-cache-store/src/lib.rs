@@ -708,6 +708,32 @@ pub fn export_group_as(
     Ok(outcome)
 }
 
+/// Forget the predictions whose action has no stored result, and count the
+/// actions. A receiver could only miss on one of them, so it must not keep
+/// everything else the builds stored from being exported.
+fn drop_predictions_without_result(store: &Path, receipts: &mut [BuildReceipt]) -> Result<usize> {
+    let action_cache = mbx_cache_core::LocalActionCache::new(store);
+    let mut found = BTreeMap::<CacheDigest, bool>::new();
+    for receipt in receipts {
+        let mut kept = Vec::with_capacity(receipt.predictions.len());
+        for prediction in std::mem::take(&mut receipt.predictions) {
+            let is_stored = match found.get(&prediction.action) {
+                Some(is_stored) => *is_stored,
+                None => {
+                    let is_stored = action_cache.find(&prediction.action)?.is_some();
+                    found.insert(prediction.action.clone(), is_stored);
+                    is_stored
+                }
+            };
+            if is_stored {
+                kept.push(prediction);
+            }
+        }
+        receipt.predictions = kept;
+    }
+    Ok(found.values().filter(|is_stored| !**is_stored).count())
+}
+
 fn export_receipts(
     store: &Path,
     mut receipts: Vec<BuildReceipt>,
@@ -735,6 +761,19 @@ fn export_receipts(
                     .cmp(right.predictions.iter().map(key))
             })
     });
+    let missing = drop_predictions_without_result(store, &mut receipts)?;
+    if missing > 0 {
+        // With nothing left there is no export, and its receipts stay pending.
+        if receipts
+            .iter()
+            .all(|receipt| receipt.predictions.is_empty())
+        {
+            eyre::bail!("none of the {missing} recorded actions has a result in the store");
+        }
+        log::warn!(
+            "{missing} recorded actions have no result in the store and were left out of the cache export"
+        );
+    }
     let mut actions = BTreeSet::new();
     let mut tasks = BTreeMap::new();
     for receipt in receipts {
