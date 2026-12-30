@@ -65,7 +65,8 @@ pub use agent::{
     ValidatedFileDigest, WrapperSpan, WrapperTiming, compiler_record_dir, compiler_record_path,
     decode_task_manifest_bin, digest_file, digest_file_validated, encode_task_manifest_bin,
     generation_task_identity, is_task_identity, merge_task_action_predictions, read_task_manifest,
-    task_manifest_actions, task_manifest_exists, write_task_manifest,
+    task_manifest_actions, task_manifest_exists, task_manifest_index_dir, task_manifest_index_path,
+    write_task_manifest,
 };
 pub use client::BlockingAgentClient;
 pub use imds::{InstanceRoleCredentials, TemporaryCredentials};

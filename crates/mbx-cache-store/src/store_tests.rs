@@ -3300,24 +3300,30 @@ fn drops_manifests_and_locks_no_checkout_claims() {
     let old = Duration::from_secs(3 * 24 * 60 * 60);
     let kept = write_manifest_aged(&store, &claimed, 10, old);
     let dropped = write_manifest_aged(&store, &unclaimed, 100, old);
-    // Compiler records: one per manifest, one a stopped build left without a
-    // manifest, and one a running build is still writing.
+    // Compiler records and indexes: one per manifest, one a stopped build left
+    // without a manifest, and one a running build is still writing.
     let records = [
-        (&claimed, old),
-        (&unclaimed, old),
-        (&"4".repeat(64), old),
-        (&"5".repeat(64), Duration::from_secs(60)),
+        mbx_cache_core::compiler_record_path,
+        mbx_cache_core::task_manifest_index_path,
     ]
-    .map(|(identity, age)| {
-        let path = mbx_cache_core::compiler_record_path(&store, identity).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"{}").unwrap();
-        crate::filetime_compat::set_file_mtime(
-            &path,
-            filetime::FileTime::from_system_time(SystemTime::now() - age),
-        )
-        .unwrap();
-        path
+    .map(|record_path| {
+        [
+            (&claimed, old),
+            (&unclaimed, old),
+            (&"4".repeat(64), old),
+            (&"5".repeat(64), Duration::from_secs(60)),
+        ]
+        .map(|(identity, age)| {
+            let path = record_path(&store, identity).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"{}").unwrap();
+            crate::filetime_compat::set_file_mtime(
+                &path,
+                filetime::FileTime::from_system_time(SystemTime::now() - age),
+            )
+            .unwrap();
+            path
+        })
     });
     // Left behind by a manifest that is already gone.
     let orphan_lock = task_manifest_lock_path(&store, &"3".repeat(64));
@@ -3342,11 +3348,13 @@ fn drops_manifests_and_locks_no_checkout_claims() {
     assert!(!dropped.exists());
     assert!(!task_manifest_lock_path(&store, &unclaimed).exists());
     assert!(!orphan_lock.exists());
-    // A compiler record goes with its manifest, or once idle without one.
-    assert!(records[0].exists());
-    assert!(!records[1].exists());
-    assert!(!records[2].exists());
-    assert!(records[3].exists());
+    // Both go with their manifest, or once idle without one.
+    for records in records {
+        assert!(records[0].exists());
+        assert!(!records[1].exists());
+        assert!(!records[2].exists());
+        assert!(records[3].exists());
+    }
 }
 
 #[test]

@@ -112,7 +112,10 @@ while changed crates compile and record new predictions.
 In this fork a group that already has predictions, but none for a compilation,
 also borrows it from the 128 most recently written groups, unless a remote
 cache is configured. Checkouts whose lockfiles differ slightly then share what
-either of them compiled.
+either of them compiled. Each group has a small index beside it that says where
+its predictions are, so that looking through all of them takes milliseconds. mbx
+makes a missing or outdated index again, for example after an older release has
+written the group.
 
 mbx saves the borrowed record under the new lockfile for subsequent commands,
 and eligible trusted CI builds publish it remotely. A shallow clone limits

@@ -1475,11 +1475,17 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
         }
         match remove(&entry.path()) {
             Ok(Removal::Removed) => {
-                // Its compiler record describes this manifest, so it goes too,
-                // under the same lock, once no manifest file remains for it.
+                // Its compiler record and index describe this manifest, so they
+                // go too, under the same lock, once no manifest file remains.
                 if !task_manifest_exists(store, identity) {
-                    if let Ok(record) = mbx_cache_core::compiler_record_path(store, identity) {
-                        let _ = std::fs::remove_file(record);
+                    for path in [
+                        mbx_cache_core::compiler_record_path(store, identity),
+                        mbx_cache_core::task_manifest_index_path(store, identity),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let _ = std::fs::remove_file(path);
                     }
                     removed.insert(identity.to_string());
                 }
@@ -1499,7 +1505,12 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
     // that ever built, including ones whose manifest this or an earlier sweep
     // removed. Records go first, since they take those locks too.
     if !dry_run {
-        prune_compiler_records(store, live);
+        for (root, suffix) in [
+            (mbx_cache_core::compiler_record_dir(store), ".json"),
+            (mbx_cache_core::task_manifest_index_dir(store), ".idx"),
+        ] {
+            prune_manifest_records(store, live, &root, suffix);
+        }
         let locks = read_dir_or_empty(&root.join("locks")).unwrap_or_else(|error| {
             log::warn!("could not list task manifest locks: {error}");
             Vec::new()
@@ -1527,25 +1538,26 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
     prune
 }
 
-/// Drop the compiler record of every identity no live checkout claims and no
+/// Drop from `root` the record of every identity no live checkout claims and no
 /// manifest remains for.
 ///
-/// A record says which compilers recorded a manifest's predictions, so it is
-/// worth nothing once the manifest is gone. A manifest this sweep removes
-/// takes its record with it; this finds the rest. A build writes its record under
-/// the manifest's lock after committing the manifest, so the record is looked
-/// at again under that lock: one a build has just written, or a manifest it
-/// has just committed, keeps it. Records are a few hundred bytes and are not
-/// counted in what a sweep frees.
-fn prune_compiler_records(store: &Path, live: &BTreeSet<String>) {
-    let root = mbx_cache_core::compiler_record_dir(store);
-    let records = read_dir_or_empty(&root).unwrap_or_else(|error| {
-        log::warn!("could not list compiler records: {error}");
+/// A compiler record says which compilers recorded a manifest's predictions and
+/// an index where in it each one is, so both are worth nothing once the manifest
+/// is gone. A manifest this sweep removes takes them with it; this finds the
+/// rest, such as an index whose manifest an older release removed. A build
+/// writes them under the manifest's lock after committing the manifest, so a
+/// record is looked at again under that lock: one a build has just written, or a
+/// manifest it has just committed, keeps it. Records are a few hundred bytes and
+/// an index is a few percent of its manifest, so neither is counted in what a sweep
+/// frees.
+fn prune_manifest_records(store: &Path, live: &BTreeSet<String>, root: &Path, suffix: &str) {
+    let records = read_dir_or_empty(root).unwrap_or_else(|error| {
+        log::warn!("could not list {}: {error}", root.display());
         Vec::new()
     });
     for entry in records {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(identity) = name.strip_suffix(".json") else {
+        let Some(identity) = name.strip_suffix(suffix) else {
             continue;
         };
         if !is_task_identity(identity)

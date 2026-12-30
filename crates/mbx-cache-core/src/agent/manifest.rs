@@ -86,10 +86,12 @@ const TASK_MANIFEST_BIN_VERSION: u8 = 1;
 /// + 32-byte task identity + 4-byte prediction count.
 const TASK_MANIFEST_BIN_HEADER_BYTES: usize = 4 + 1 + 1 + 32 + 4;
 /// Trailing BLAKE3 checksum of all preceding bytes.
-const TASK_MANIFEST_BIN_CHECKSUM_BYTES: usize = 32;
+pub(super) const TASK_MANIFEST_BIN_CHECKSUM_BYTES: usize = 32;
+/// An encoded digest: its algorithm, hash, and size.
+const DIGEST_BIN_BYTES: usize = 1 + 32 + 8;
 /// Minimum bytes occupied by one encoded prediction (two digests + u16 adapter
 /// length + u32 payload length).
-const TASK_MANIFEST_BIN_MIN_PREDICTION_BYTES: usize = (1 + 32 + 8) * 2 + 2 + 4;
+const TASK_MANIFEST_BIN_MIN_PREDICTION_BYTES: usize = DIGEST_BIN_BYTES * 2 + 2 + 4;
 const DIGEST_ALG_BLAKE3: u8 = 0;
 const DIGEST_ALG_SHA256: u8 = 1;
 
@@ -171,8 +173,100 @@ pub fn encode_task_manifest_bin(manifest: &TaskActionManifest) -> Result<Vec<u8>
     Ok(buf)
 }
 
-/// Decode and verify a local binary task action manifest for `task`.
-pub fn decode_task_manifest_bin(task: &str, bytes: &[u8]) -> Result<TaskActionManifest> {
+/// One prediction as a binary manifest holds it, with the digests still raw.
+pub(super) struct RawPrediction<'a> {
+    /// Where in the manifest file the record starts.
+    pub(super) offset: usize,
+    /// The whole record.
+    pub(super) bytes: &'a [u8],
+    invocation: &'a [u8; DIGEST_BIN_BYTES],
+    action: &'a [u8; DIGEST_BIN_BYTES],
+    adapter: &'a [u8],
+    payload: &'a [u8],
+}
+
+impl<'a> RawPrediction<'a> {
+    /// Read the record that `body` has at `offset`.
+    fn at(body: &'a [u8], offset: usize) -> Result<Self> {
+        fn take<'a>(rest: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
+            let (taken, after) = rest
+                .split_at_checked(len)
+                .ok_or_else(|| eyre::eyre!("truncated binary task action manifest"))?;
+            *rest = after;
+            Ok(taken)
+        }
+        let start = body.get(offset..).unwrap_or_default();
+        let mut rest = start;
+        let invocation = take(&mut rest, DIGEST_BIN_BYTES)?.try_into().unwrap();
+        let action = take(&mut rest, DIGEST_BIN_BYTES)?.try_into().unwrap();
+        let adapter_len = u16::from_le_bytes(take(&mut rest, 2)?.try_into().unwrap());
+        let adapter = take(&mut rest, adapter_len.into())?;
+        let payload_len = u32::from_le_bytes(take(&mut rest, 4)?.try_into().unwrap()) as usize;
+        if payload_len > MAX_ACTION_PREDICTION_PAYLOAD {
+            bail!("prediction payload exceeds limit in binary task action manifest");
+        }
+        let payload = take(&mut rest, payload_len)?;
+        Ok(Self {
+            offset,
+            bytes: &start[..start.len() - rest.len()],
+            invocation,
+            action,
+            adapter,
+            payload,
+        })
+    }
+
+    /// Read a record that was cut out of a manifest.
+    pub(super) fn parse(bytes: &'a [u8]) -> Result<Self> {
+        let raw = Self::at(bytes, 0)?;
+        if raw.bytes.len() != bytes.len() {
+            bail!("trailing bytes after a binary task action prediction");
+        }
+        Ok(raw)
+    }
+
+    pub(super) fn invocation_hash(&self) -> &'a [u8] {
+        &self.invocation[1..33]
+    }
+
+    pub(super) fn decode(&self) -> Result<ActionPrediction> {
+        let adapter = std::str::from_utf8(self.adapter)
+            .map_err(|_| eyre::eyre!("invalid UTF-8 adapter in binary task action manifest"))?;
+        if adapter.is_empty()
+            || !adapter
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            bail!("invalid adapter name in binary task action manifest");
+        }
+        let payload = std::str::from_utf8(self.payload)
+            .map_err(|_| eyre::eyre!("invalid UTF-8 payload in binary task action manifest"))?;
+        Ok(ActionPrediction {
+            invocation: decode_digest_bin(self.invocation)?,
+            action: decode_digest_bin(self.action)?,
+            adapter: adapter.to_owned(),
+            payload: payload.to_owned(),
+        })
+    }
+}
+
+fn decode_digest_bin(bytes: &[u8; DIGEST_BIN_BYTES]) -> Result<CacheDigest> {
+    if bytes[0] != DIGEST_ALG_BLAKE3 {
+        bail!("invalid digest algorithm in binary task action manifest");
+    }
+    Ok(CacheDigest {
+        algorithm: DigestAlgorithm::Blake3.as_str().to_owned(),
+        hash: hex::encode(&bytes[1..33]),
+        size: u64::from_le_bytes(bytes[33..].try_into().unwrap()),
+    })
+}
+
+/// Verify a local binary task action manifest for `task` and walk through its
+/// records, which are only decoded on request.
+pub(super) fn raw_predictions<'a>(
+    task: &str,
+    bytes: &'a [u8],
+) -> Result<impl ExactSizeIterator<Item = Result<RawPrediction<'a>>>> {
     validate_task_identity(task)?;
     if bytes.len() < TASK_MANIFEST_BIN_HEADER_BYTES + TASK_MANIFEST_BIN_CHECKSUM_BYTES {
         bail!("truncated binary task action manifest");
@@ -187,12 +281,10 @@ pub fn decode_task_manifest_bin(task: &str, bytes: &[u8]) -> Result<TaskActionMa
     if blake3::hash(body).as_bytes() != checksum {
         bail!("binary task action manifest checksum mismatch");
     }
-    let version = body[5];
-    if version != TASK_ACTION_MANIFEST_VERSION {
+    if body[5] != TASK_ACTION_MANIFEST_VERSION {
         bail!("invalid task action manifest version");
     }
-    let decoded_task = hex::encode(&body[6..38]);
-    if decoded_task != task {
+    if hex::encode(&body[6..38]) != task {
         bail!("binary task action manifest task identity mismatch");
     }
     let count = u32::from_le_bytes(body[38..42].try_into().unwrap()) as usize;
@@ -202,75 +294,32 @@ pub fn decode_task_manifest_bin(task: &str, bytes: &[u8]) -> Result<TaskActionMa
     {
         bail!("invalid binary task action manifest prediction count");
     }
-
-    let mut cursor = TASK_MANIFEST_BIN_HEADER_BYTES;
-    let take = |cursor: &mut usize, len: usize| -> Result<&[u8]> {
-        let end = cursor
-            .checked_add(len)
-            .ok_or_else(|| eyre::eyre!("binary task action manifest offset overflow"))?;
-        let slice = body
-            .get(*cursor..end)
-            .ok_or_else(|| eyre::eyre!("truncated binary task action manifest"))?;
-        *cursor = end;
-        Ok(slice)
-    };
-
-    let decode_blake3_digest = |cursor: &mut usize| -> Result<(CacheDigest, [u8; 32])> {
-        let alg = take(cursor, 1)?[0];
-        if alg != DIGEST_ALG_BLAKE3 {
-            bail!("invalid digest algorithm in binary task action manifest");
+    let mut offset = TASK_MANIFEST_BIN_HEADER_BYTES;
+    Ok((0..count).map(move |index| {
+        let raw = RawPrediction::at(body, offset)?;
+        offset += raw.bytes.len();
+        if index + 1 == count && offset != body.len() {
+            bail!("trailing bytes in binary task action manifest");
         }
-        let hash_bytes: [u8; 32] = take(cursor, 32)?.try_into().unwrap();
-        let size = u64::from_le_bytes(take(cursor, 8)?.try_into().unwrap());
-        Ok((
-            CacheDigest {
-                algorithm: DigestAlgorithm::Blake3.as_str().to_owned(),
-                hash: hex::encode(hash_bytes),
-                size,
-            },
-            hash_bytes,
-        ))
-    };
+        Ok(raw)
+    }))
+}
 
-    let mut predictions = Vec::with_capacity(count);
-    let mut seen_invocations = HashSet::with_capacity(count);
-    for _ in 0..count {
-        let (invocation, invocation_hash) = decode_blake3_digest(&mut cursor)?;
-        if !seen_invocations.insert((invocation_hash, invocation.size)) {
+/// Decode and verify a local binary task action manifest for `task`.
+pub fn decode_task_manifest_bin(task: &str, bytes: &[u8]) -> Result<TaskActionManifest> {
+    let raw_predictions = raw_predictions(task, bytes)?;
+    let mut predictions = Vec::with_capacity(raw_predictions.len());
+    let mut seen_invocations = HashSet::with_capacity(raw_predictions.len());
+    for raw in raw_predictions {
+        let raw = raw?;
+        if !seen_invocations.insert(raw.invocation) {
             bail!("duplicate invocation in binary task action manifest");
         }
-        let (action, _) = decode_blake3_digest(&mut cursor)?;
-        let adapter_len = u16::from_le_bytes(take(&mut cursor, 2)?.try_into().unwrap()) as usize;
-        let adapter_bytes = take(&mut cursor, adapter_len)?;
-        let adapter = std::str::from_utf8(adapter_bytes)
-            .map_err(|_| eyre::eyre!("invalid UTF-8 adapter in binary task action manifest"))?;
-        if adapter.is_empty()
-            || !adapter
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
-            bail!("invalid adapter name in binary task action manifest");
-        }
-        let payload_len = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap()) as usize;
-        if payload_len > MAX_ACTION_PREDICTION_PAYLOAD {
-            bail!("prediction payload exceeds limit in binary task action manifest");
-        }
-        let payload_bytes = take(&mut cursor, payload_len)?;
-        let payload = std::str::from_utf8(payload_bytes)
-            .map_err(|_| eyre::eyre!("invalid UTF-8 payload in binary task action manifest"))?;
-        predictions.push(ActionPrediction {
-            invocation,
-            action,
-            adapter: adapter.to_owned(),
-            payload: payload.to_owned(),
-        });
-    }
-    if cursor != body.len() {
-        bail!("trailing bytes in binary task action manifest");
+        predictions.push(raw.decode()?);
     }
     Ok(TaskActionManifest {
-        version,
-        task: decoded_task,
+        version: TASK_ACTION_MANIFEST_VERSION,
+        task: task.to_owned(),
         predictions,
     })
 }
@@ -345,6 +394,7 @@ pub(super) fn write_task_manifest_in_dir(dir: &Path, manifest: &TaskActionManife
     temporary
         .persist(task_manifest_bin_path_in_dir(dir, &manifest.task))
         .map_err(|error| error.error)?;
+    super::borrowed::write_index(dir, &manifest.task, &bytes);
     match fs::remove_file(task_manifest_json_path_in_dir(dir, &manifest.task)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

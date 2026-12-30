@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime};
 const ACTION_PROMISE_WAIT: Duration = Duration::from_secs(60 * 60);
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
+mod borrowed;
 mod compilers;
 mod file_digest;
 mod manifest;
@@ -30,6 +31,7 @@ mod prefetch;
 mod stats;
 mod wire;
 
+pub use borrowed::{task_manifest_index_dir, task_manifest_index_path};
 pub use compilers::{
     COMPILATION_RECORDED, COMPILATION_UNCONSULTED, CompilationRecord, compiler_record_dir,
     compiler_record_path,
@@ -174,11 +176,10 @@ const NEWEST_MANIFEST_CANDIDATES: usize = 8;
 /// How many of the store's most recently written manifests lend their
 /// predictions to a task that has none for an invocation.
 ///
-/// Nothing is inherited here, so an unrelated manifest costs only its read.
+/// Nothing is inherited here, so an unrelated manifest costs only its index.
 /// Checkouts of one busy repository went through 26 lockfile states in half a
 /// day, and a kind of build that runs twice a day has its predictions behind
-/// all of those. Reading 79 manifests of up to 22 MB took under half a second
-/// and kept 100 MB, once for a build that misses a prediction.
+/// all of those. See [`borrowed`] for how they are searched.
 const BORROWED_MANIFESTS: usize = 128;
 
 /// Remote action-cache access owned by one task session.
@@ -454,9 +455,9 @@ pub struct CacheAgent {
     task_actions: Arc<Mutex<BTreeMap<String, TaskActionState>>>,
     /// Where a task may inherit predictions from, by task identity.
     task_fallbacks: Arc<Mutex<BTreeMap<String, TaskFallbacks>>>,
-    /// What the store's newest manifests hold, read when a task first lacks a
+    /// The indexes of the store's newest manifests, read when a task first lacks a
     /// prediction. See [`Self::borrowed_prediction`].
-    borrowed_predictions: Arc<tokio::sync::OnceCell<BTreeMap<CacheDigest, ActionPrediction>>>,
+    lenders: Arc<tokio::sync::OnceCell<Arc<borrowed::Lenders>>>,
     next_task_run: Arc<AtomicU64>,
     manifest_write_lock: Arc<Mutex<()>>,
     remote: Option<Arc<RemoteCacheClient>>,
@@ -1137,7 +1138,7 @@ impl CacheAgent {
             recorded_compilers: Arc::new(compilers::RecordedCompilers::new(&cache_dir)),
             task_actions: Arc::new(Mutex::new(BTreeMap::new())),
             task_fallbacks: Arc::new(Mutex::new(BTreeMap::new())),
-            borrowed_predictions: Arc::new(tokio::sync::OnceCell::new()),
+            lenders: Arc::new(tokio::sync::OnceCell::new()),
             next_task_run: Arc::new(AtomicU64::new(0)),
             manifest_write_lock: Arc::new(Mutex::new(())),
             remote,
@@ -3978,35 +3979,25 @@ impl CacheAgent {
         if self.remote.is_some() || !self.task_fallbacks.lock().unwrap().contains_key(task) {
             return None;
         }
-        let borrowed = self
-            .borrowed_predictions
-            .get_or_init(|| async {
+        let lenders = self
+            .lenders
+            .get_or_try_init(|| async {
                 let agent = self.clone();
-                tokio::task::spawn_blocking(move || agent.newest_predictions())
-                    .await
-                    .unwrap_or_default()
+                tokio::task::spawn_blocking(move || {
+                    Arc::new(borrowed::Lenders::load(
+                        &agent.manifest_dir,
+                        agent.newest_task_identities(BORROWED_MANIFESTS),
+                    ))
+                })
+                .await
             })
-            .await;
-        borrowed.get(invocation).cloned()
-    }
-
-    /// The predictions of the store's newest manifests; of two for the same
-    /// invocation, the one in the newer manifest.
-    fn newest_predictions(&self) -> BTreeMap<CacheDigest, ActionPrediction> {
-        let mut predictions = BTreeMap::new();
-        for identity in self.newest_task_identities(BORROWED_MANIFESTS) {
-            match self.load_task_manifest(&identity) {
-                Ok(manifest) => {
-                    for prediction in manifest.into_iter().flat_map(|found| found.predictions) {
-                        predictions
-                            .entry(prediction.invocation.clone())
-                            .or_insert(prediction);
-                    }
-                }
-                Err(error) => debug!("predictions of {identity} were not borrowed: {error:#}"),
-            }
-        }
-        predictions
+            .await
+            .ok()?
+            .clone();
+        let invocation = invocation.clone();
+        tokio::task::spawn_blocking(move || lenders.find(&invocation))
+            .await
+            .ok()?
     }
 
     fn record_action_prediction(
