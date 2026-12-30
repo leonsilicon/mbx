@@ -1,13 +1,15 @@
 //! Store inspection and garbage collection.
 //!
-//! The store holds seven trees: `cas/v1` for content-addressed objects,
+//! The store holds eight trees: `cas/v1` for content-addressed objects,
 //! `action-results/v1` for the results that reference them, `task-manifests/v1`
 //! for the prediction index, `predictions/v1` for the predictions of running and
-//! recent builds, `checkouts/v1` for the checkouts that have built each identity, `build-receipts/v1` for exact completed build closures, and
+//! recent builds, `interface-witnesses/v1` for what earlier compilations read of
+//! the crates below them, `checkouts/v1` for the checkouts that have built each identity, `build-receipts/v1` for exact completed build closures, and
 //! `sessions/v1` for per-build event streams. Only the first two are collected
 //! for size; receipts are small, checkout records expire with their checkout
 //! claims, a manifest goes once no live checkout claims its identity, a
-//! prediction published on its own goes days after it was written, and
+//! prediction published on its own and an interface witness go days after they
+//! were written, and
 //! session streams are bounded by age and count because they are history
 //! rather than cache content.
 
@@ -67,6 +69,11 @@ const TASK_MANIFEST_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 /// another lockfile. By the time a sweep removes it, a task manifest has had it
 /// for days.
 const PUBLISHED_PREDICTION_RETENTION: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+/// How long the witnesses of an invocation are kept after one was last added.
+///
+/// Nothing else has them, so they stay as long as the results that they find
+/// are likely to.
+const INTERFACE_WITNESS_RETENTION: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const MAX_SESSIONS: usize = 256;
 
 /// Limits on finished session event files. `None` disables a limit.
@@ -1601,22 +1608,39 @@ fn prune_manifest_records(store: &Path, live: &BTreeSet<String>, root: &Path, su
 /// costs that build's prediction for other lockfiles. They are not counted in
 /// what a sweep frees.
 fn prune_published_predictions(store: &Path) {
+    prune_sharded_files(
+        &mbx_cache_core::published_prediction_dir(store),
+        PUBLISHED_PREDICTION_RETENTION,
+    );
+}
+
+/// Drop the interface witnesses of invocations that nobody has compiled for
+/// [`INTERFACE_WITNESS_RETENTION`]. Without one, a crate compiles once more.
+fn prune_interface_witnesses(store: &Path) {
+    prune_sharded_files(
+        &mbx_cache_core::interface_witness_dir(store),
+        INTERFACE_WITNESS_RETENTION,
+    );
+}
+
+/// Drop the files in the folders of `tree` that are older than `retention`.
+fn prune_sharded_files(tree: &Path, retention: Duration) {
     let list = |directory: &Path| {
         read_dir_or_empty(directory).unwrap_or_else(|error| {
             log::warn!("could not list {}: {error}", directory.display());
             Vec::new()
         })
     };
-    for shard in list(&mbx_cache_core::published_prediction_dir(store)) {
+    for shard in list(tree) {
         if !shard.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         // The directories stay: a build may be about to write into one, and
         // there are 256 at most.
         for entry in list(&shard.path()) {
-            let expired = entry.metadata().is_ok_and(|metadata| {
-                metadata.is_file() && is_older_than(&metadata, PUBLISHED_PREDICTION_RETENTION)
-            });
+            let expired = entry
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && is_older_than(&metadata, retention));
             if expired {
                 let _ = std::fs::remove_file(entry.path());
             }
@@ -2703,6 +2727,7 @@ fn collect(
     outcome.removed_bytes += manifests.removed_bytes;
     if !dry_run {
         prune_published_predictions(store);
+        prune_interface_witnesses(store);
     }
 
     let mut virtually_removed = already_removed;

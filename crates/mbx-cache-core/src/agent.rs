@@ -31,6 +31,7 @@ mod prefetch;
 mod published;
 mod stats;
 mod wire;
+mod witnesses;
 
 pub use borrowed::{task_manifest_index_dir, task_manifest_index_path};
 pub use compilers::{
@@ -41,6 +42,10 @@ use prefetch::prediction_prefetch_group;
 #[cfg(test)]
 pub(crate) use prefetch::select_prefetch_actions;
 pub use published::{published_prediction_dir, published_prediction_path};
+pub use witnesses::{
+    MAX_INTERFACE_WITNESSES, interface_witness_dir, interface_witness_path,
+    read_interface_witnesses, record_interface_witness,
+};
 
 pub use file_digest::{
     FileDigestCache, FileDigestResolution, FileDigestScope, FileIdentity, FileObjectIdentity,
@@ -65,8 +70,8 @@ pub use stats::{AgentStats, CompilerStats, HitSourceStats};
 use wire::MAX_REQUEST_BYTES;
 pub use wire::{
     AGENT_PROTOCOL_VERSION, ActionDiagnostic, AgentEvent, AgentEventObserver, AgentRequest,
-    AgentResponse, CompileMetadata, IncrementalState, PinnedFile, PinnedState, RestoreStats,
-    SharedStateMetrics, WrapperSpan, WrapperTiming,
+    AgentResponse, CompileMetadata, IncrementalState, InterfaceOutcome, PinnedFile, PinnedState,
+    RestoreStats, SharedStateMetrics, WrapperSpan, WrapperTiming,
 };
 
 const MAX_EXECUTABLE_IDENTITIES: usize = 64;
@@ -203,6 +208,9 @@ struct AtomicAgentStats {
     shared_state_restored_compilations: AtomicU64,
     private_state_existing_compilations: AtomicU64,
     private_state_cold_compilations: AtomicU64,
+    interface_hits: AtomicU64,
+    interface_shadow_matches: AtomicU64,
+    interface_shadow_mismatches: AtomicU64,
     shared_state_fetched_bytes: AtomicU64,
     shared_state_fetch_duration_ns: AtomicU64,
     shared_state_unpacked_bytes: AtomicU64,
@@ -2454,6 +2462,12 @@ impl CacheAgent {
                 .stats
                 .private_state_cold_compilations
                 .load(Ordering::Relaxed),
+            interface_hits: self.stats.interface_hits.load(Ordering::Relaxed),
+            interface_shadow_matches: self.stats.interface_shadow_matches.load(Ordering::Relaxed),
+            interface_shadow_mismatches: self
+                .stats
+                .interface_shadow_mismatches
+                .load(Ordering::Relaxed),
             shared_state_fetched_bytes: self
                 .stats
                 .shared_state_fetched_bytes
@@ -3441,6 +3455,7 @@ impl CacheAgent {
         self.record_restore(restore);
         self.stats.lookups.fetch_add(1, Ordering::Relaxed);
         self.stats.hits.fetch_add(1, Ordering::Relaxed);
+        self.record_interface_outcome(metadata.as_ref());
         self.emit_action(
             diagnostic,
             AgentEvent::ActionHit {
@@ -3450,6 +3465,18 @@ impl CacheAgent {
             },
         );
         Ok(AgentResponse::ActionHitRecorded)
+    }
+
+    fn record_interface_outcome(&self, metadata: Option<&CompileMetadata>) {
+        let counter = match metadata.and_then(|metadata| metadata.interface.as_ref()) {
+            Some(InterfaceOutcome::Hit) => &self.stats.interface_hits,
+            Some(InterfaceOutcome::ShadowMatch) => &self.stats.interface_shadow_matches,
+            Some(InterfaceOutcome::ShadowMismatch { .. }) => {
+                &self.stats.interface_shadow_mismatches
+            }
+            None => return,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     fn record_restore(&self, restore: RestoreStats) {
@@ -3512,6 +3539,7 @@ impl CacheAgent {
         {
             self.record_shared_state(shared);
         }
+        self.record_interface_outcome(metadata.as_ref());
         // Fetched state is counted above; this is the rest of where a
         // compilation's state came from.
         let source = metadata

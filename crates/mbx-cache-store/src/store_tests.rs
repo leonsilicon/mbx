@@ -3320,6 +3320,34 @@ fn drops_published_predictions_once_they_are_old() {
 }
 
 #[test]
+fn drops_interface_witnesses_once_they_are_old() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let day = Duration::from_secs(24 * 60 * 60);
+    let write = |name: &str, age: Duration| {
+        let unit = CacheDigest::blake3(name.as_bytes());
+        mbx_cache_core::record_interface_witness(&store, &unit, 1, |_, _| true).unwrap();
+        let path = mbx_cache_core::interface_witness_path(&store, &unit).unwrap();
+        crate::filetime_compat::set_file_mtime(
+            &path,
+            filetime::FileTime::from_system_time(SystemTime::now() - age),
+        )
+        .unwrap();
+        path
+    };
+    // Longer than a prediction, which a manifest has as well.
+    let recent = write("recent", 5 * day);
+    let old = write("old", 15 * day);
+
+    gc_dry_run(&store, u64::MAX).unwrap();
+    assert!(old.exists(), "a preview removes nothing");
+
+    gc(&store, u64::MAX).unwrap();
+    assert!(recent.exists());
+    assert!(!old.exists());
+}
+
+#[test]
 fn drops_manifests_and_locks_no_checkout_claims() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path().join("store");

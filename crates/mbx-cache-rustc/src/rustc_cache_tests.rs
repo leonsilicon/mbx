@@ -1466,6 +1466,7 @@ fn resolves_cargo_library_outputs() {
                 working_dir.join("target/debug/deps/libwidget-abc123.rmeta"),
             ],
             dep_info: working_dir.join("target/debug/deps/widget-abc123.d"),
+            companions: Vec::new(),
         }
     );
 }
@@ -1492,6 +1493,7 @@ fn resolves_a_compiler_linked_wasm_binary() {
             directory: working_dir.join("target/wasm32-unknown-unknown/debug/deps"),
             files: vec![executable],
             dep_info: working_dir.join("target/wasm32-unknown-unknown/debug/deps/widget-abc123.d"),
+            companions: Vec::new(),
         }
     );
 }
@@ -1662,6 +1664,7 @@ fn resolves_an_output_file_when_every_emit_names_its_path() {
                 working_dir.join("target/widget.rmeta"),
             ],
             dep_info: working_dir.join("target/widget.d"),
+            companions: Vec::new(),
         }
     );
 }
@@ -5278,6 +5281,7 @@ fn a_build_script_is_recognized_by_its_crate_name() {
         directory: PathBuf::from("/t/debug/build/pkg-1"),
         files: vec![PathBuf::from("/t/debug/build/pkg-1").join(name)],
         dep_info: PathBuf::from("/t/debug/build/pkg-1").join(format!("{name}.d")),
+        companions: Vec::new(),
     };
 
     assert!(

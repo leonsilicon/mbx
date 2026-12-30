@@ -110,7 +110,11 @@ impl Session {
                     avoided_compiler_ns: detail.avoided_compiler_ns,
                 });
             }
-            SessionEvent::WrapperTiming { .. } => {}
+            // The row that follows each of these has the compilation itself.
+            SessionEvent::WrapperTiming { .. }
+            | SessionEvent::InterfaceHit { .. }
+            | SessionEvent::InterfaceShadowMatch { .. }
+            | SessionEvent::InterfaceShadowMismatch { .. } => {}
             SessionEvent::Truncated { .. } => self.truncated = true,
             SessionEvent::SessionFinished { ts_ms, stats, .. } => {
                 self.finished_ms = Some(ts_ms);

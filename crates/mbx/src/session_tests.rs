@@ -1895,6 +1895,18 @@ fn the_incremental_state_line_counts_the_checkouts_own_state() {
 }
 
 #[test]
+fn interface_keys_restore_only_when_asked_to() {
+    let parse = |value: &str| InterfaceKeys::parse(Some(OsStr::new(value)));
+    assert_eq!(InterfaceKeys::parse(None), InterfaceKeys::Store);
+    assert_eq!(parse("1"), InterfaceKeys::Restore);
+    assert_eq!(parse("shadow"), InterfaceKeys::Shadow);
+    assert_eq!(parse("0"), InterfaceKeys::Off);
+    assert_eq!(parse("shadwo"), InterfaceKeys::Store);
+    assert!(parse("1").look_up() && parse("shadow").look_up());
+    assert!(!parse("0").look_up() && !parse("").look_up());
+}
+
+#[test]
 fn finds_crate_names_in_transparent_invocations() {
     assert_eq!(
         crate_name_argument(&["--crate-name".into(), "fixture".into()]),

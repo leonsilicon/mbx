@@ -1167,6 +1167,18 @@ impl EventStream {
             .remove(position)
             .map(|pending| pending.diagnostic)
     }
+
+    /// Record what an interface key found, before the row of its compilation.
+    fn interface(
+        &self,
+        metadata: Option<&mbx_cache_core::CompileMetadata>,
+        crate_name: Option<&str>,
+    ) {
+        if let Some(outcome) = metadata.and_then(|metadata| metadata.interface.clone()) {
+            self.writer
+                .interface(outcome, crate_name.map(str::to_string));
+        }
+    }
 }
 
 impl AgentEventObserver for EventStream {
@@ -1179,6 +1191,7 @@ impl AgentEventObserver for EventStream {
                 metadata,
             } => {
                 let diagnostic = self.take_diagnostic("hit", crate_name.as_deref());
+                self.interface(metadata.as_ref(), crate_name.as_deref());
                 self.writer.action_with_metadata(
                     ActionOutcome::Hit,
                     crate_name,
@@ -1228,6 +1241,7 @@ impl AgentEventObserver for EventStream {
                 incremental,
                 metadata,
             } => {
+                self.interface(metadata.as_ref(), crate_name.as_deref());
                 let recorded_outcome = match outcome.as_str() {
                     // An incremental compilation reaches the ledger under what
                     // its lookup did. It had no row at all while its outcome
@@ -3056,6 +3070,57 @@ pub(crate) fn share_out_dir_requested() -> bool {
 pub(crate) fn share_workspace_root_requested() -> bool {
     std::env::var_os(SHARE_WORKSPACE_ROOT_ENV)
         .is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// The switch for interface keys, for whoever builds to set.
+///
+/// Read from the environment alone and passed on by Cargo, so that it also
+/// works under a persistent wrapper, which has no session to resolve settings.
+const INTERFACE_KEYS_ENV: &str = "MBX_INTERFACE_KEYS";
+
+/// What to do with the interface keys of crates compiled with
+/// `-Zinterface-hash`. Without that flag there are none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InterfaceKeys {
+    /// Neither look results up by them nor store any.
+    Off,
+    /// Only store, so that results are there once somebody looks.
+    Store,
+    /// Look up, compile all the same, and compare.
+    Shadow,
+    /// Look up, and restore what is found.
+    Restore,
+}
+
+impl InterfaceKeys {
+    pub(crate) fn requested() -> Self {
+        Self::parse(std::env::var_os(INTERFACE_KEYS_ENV).as_deref())
+    }
+
+    /// Anything unknown stores and restores nothing by them: a misspelling must
+    /// not turn on what is meant to be asked for.
+    fn parse(value: Option<&OsStr>) -> Self {
+        match value.and_then(OsStr::to_str) {
+            Some("1" | "true" | "yes" | "on") => Self::Restore,
+            Some("shadow") => Self::Shadow,
+            Some("0" | "false" | "no" | "off") => Self::Off,
+            _ => Self::Store,
+        }
+    }
+
+    /// Whether results are looked up by them.
+    pub(crate) fn look_up(self) -> bool {
+        matches!(self, Self::Shadow | Self::Restore)
+    }
+}
+
+/// The store that this shim's session uses, or the configured one for a shim
+/// that has no session.
+pub(crate) fn store_dir() -> Result<PathBuf> {
+    match std::env::var_os(GC_CACHE_DIR_ENV).filter(|path| !path.is_empty()) {
+        Some(cache_dir) => Ok(PathBuf::from(cache_dir).join("actions")),
+        None => Ok(Config::load()?.store_dir()),
+    }
 }
 
 /// Whether this shim was started by the project's own `rustc-wrapper` (see

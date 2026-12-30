@@ -10,15 +10,15 @@ use eyre::{Context, Result, bail};
 use mbx_cache_core::{
     ActionDiagnostic, ActionPrediction, AgentRequest, AgentResponse, COMPILATION_RECORDED,
     COMPILATION_UNCONSULTED, CacheDigest, CacheDirectory, CacheFileNode, CompilationRecord,
-    CompileMetadata, FileDigestScope, FileIdentity, FileSnapshot, IncrementalState, PinnedFile,
-    RecordedFileDigest, RemoteActionResult, RestoreStats, RustcMetadata, SharedStateMetrics,
-    canonical_json,
+    CompileMetadata, FileDigestScope, FileIdentity, FileSnapshot, IncrementalState,
+    InterfaceOutcome, PinnedFile, RecordedFileDigest, RemoteActionResult, RestoreStats,
+    RustcMetadata, SharedStateMetrics, canonical_json,
 };
 use mbx_cache_rustc::{
-    ActionContext, ActionInput, BypassReason, CompilerIdentity, DiscoveredInputs, LinkerIdentity,
-    ParseOptions, PathAliases, PathMapping, RustcAction, RustcDepInfo, RustcInputPrediction,
-    RustcInvocation, RustcOutputs, normalize_input_path, normalize_mapped_path, redact_environment,
-    restore_environment,
+    ActionContext, ActionInput, BypassReason, CompilerIdentity, DiscoveredInputs, InterfaceWitness,
+    LinkerIdentity, ParseOptions, PathAliases, PathMapping, RustcAction, RustcDepInfo,
+    RustcInputPrediction, RustcInvocation, RustcOutputs, UsedItems, normalize_input_path,
+    normalize_mapped_path, redact_environment, restore_environment,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -548,15 +548,25 @@ fn compile_cached(
         let out_dir = RelativeOutDir::new(arguments, &working_dir, invocation.target());
         (remap, out_dir, prefix)
     });
-    if publish_eager || workspace_baseline {
-        compilation.incremental_state = Some(if cwd_remap.is_some() {
+    let state_generation = || {
+        if cwd_remap.is_some() {
             // Its debug info differs from a result compiled without the flag.
             let suffix = incremental::archive::CWD_REMAP_SUFFIX;
             format!("{}{suffix}", incremental::STATE_GENERATION)
         } else {
             incremental::STATE_GENERATION.into()
-        });
+        }
+    };
+    if publish_eager || workspace_baseline {
+        compilation.incremental_state = Some(state_generation());
     }
+    // Above a private artifact, a unit has no key of its own to look up. What
+    // this build stored of it before that artifact was edited has the key of a
+    // unit with state, and that is the result an interface key is to find.
+    let interface_state = compilation.incremental_state.clone().or_else(|| {
+        (baseline_enabled && private_inputs && source_is_in_workspace(&compilation))
+            .then(state_generation)
+    });
     // Such a learned build attaches a baseline's state to its result, and
     // starts an edit from the state of the result this checkout restored.
     // State that fits only this checkout is no use to another, so without the
@@ -706,6 +716,49 @@ fn compile_cached(
     // Neither lookup restored the crate: take back the private plan set aside.
     if let Some(hot) = hot_after_lookup {
         learned = hot;
+    }
+
+    // No result has the contents of these inputs. One may still have read
+    // nothing that has changed. Also asked for a crate above a private one,
+    // whose edits are the usual reason: what a private artifact offers is as
+    // well known as what any other does.
+    let interface_keys = if verify || !invocation.has_interface_key() {
+        session::InterfaceKeys::Off
+    } else {
+        session::InterfaceKeys::requested()
+    };
+    let mut shadowed = None;
+    if interface_keys.look_up() {
+        let restore = interface_keys == session::InterfaceKeys::Restore;
+        if let Some((mut cached, witness)) = find_by_interface(
+            &compilation,
+            &outputs,
+            interface_state.as_ref(),
+            restore,
+            unit_kind.as_deref(),
+        ) {
+            if restore {
+                cached.restore.avoided_compiler_duration_ns = witness.inputs().compiler_duration_ns;
+                cached.restore.avoided_compiler_cpu_ns = witness.inputs().compiler_cpu_ns;
+                if learned_enabled && source_is_in_workspace(&compilation) {
+                    record_interface_baseline(&compilation, &outputs);
+                }
+                record_action_hit_with_metadata(
+                    &cached.action,
+                    cached.restore,
+                    invocation.crate_name(),
+                    None,
+                    Some(CompileMetadata {
+                        unit_kind: unit_kind.clone(),
+                        interface: Some(InterfaceOutcome::Hit),
+                        ..Default::default()
+                    }),
+                );
+                let _ = replay_bytes(&cached.stdout, &cached.stderr);
+                return Ok(ExitCode::SUCCESS);
+            }
+            shadowed = Some(cached);
+        }
     }
 
     // Everything past this point would run the real compiler, so this is
@@ -946,6 +999,9 @@ fn compile_cached(
         && incremental_flag.is_none()
         && cwd_remap.is_none()
         && wrapper_argument.is_none()
+        // A build server knows nothing of the lists beside the metadata, nor of
+        // the crates that are only named in them.
+        && !invocation.hashes_interfaces()
         // A wrapper the project runs this inside has controls (a lock, a
         // memory limit) that a build server would not honor.
         && !session::inside_project_wrapper()
@@ -1044,6 +1100,9 @@ fn compile_cached(
             .chain(std::iter::once(&outputs.dep_info))
             .map(PathBuf::as_path),
     );
+    // rustc leaves a list out where it has nothing true to say, so one from an
+    // earlier compilation must not pass for this one's.
+    remove_companions(&outputs, |_| true)?;
     // Clear pre-existing split DWARF sidecars belonging to this unit before
     // compiling so subsequent edits in the same unit directory do not leave
     // stale or read-only `.rcgu.dwo` files behind.
@@ -1385,7 +1444,26 @@ fn compile_cached(
             None
         },
         shared_state: fetched_state,
+        interface: None,
     });
+    // Compared while the outputs are as rustc left them: publishing can replace
+    // them with those of a stored result.
+    if let Some(cached) = &shadowed {
+        let difference = interface_divergence(cached, &output, learned.engaged());
+        if let Some(difference) = &difference {
+            session::report_shim_warning(&format!(
+                "the interface key of {} found another result than the compiler's (action {}): {difference}",
+                invocation.crate_name().escape_default(),
+                cached.action.hash,
+            ));
+        }
+        if let Some(metadata) = &mut metadata {
+            metadata.interface = Some(match difference {
+                Some(difference) => InterfaceOutcome::ShadowMismatch { difference },
+                None => InterfaceOutcome::ShadowMatch,
+            });
+        }
+    }
     if output.status.success()
         && let Some(inputs) = &portable.build_script_inputs
         && let Err(error) = inputs.verify()
@@ -1635,6 +1713,23 @@ fn compile_cached(
                         let (action, packed) =
                             publish_result(&candidates, &outputs, &output, mappings, state, kind)?;
                         packed_state = packed;
+                        if interface_keys != session::InterfaceKeys::Off
+                            && let Err(error) = publish_by_interface(
+                                &compilation,
+                                &outputs,
+                                &action.digest,
+                                &discovered,
+                                &output.stderr,
+                                &timing,
+                            )
+                        {
+                            // The exact key has the result, so only a shortcut
+                            // is lost.
+                            session::report_shim_debug(&format!(
+                                "{} has no interface key: {error:#}",
+                                invocation.crate_name()
+                            ));
+                        }
                         action
                     };
                     if private_outputs {
@@ -2167,6 +2262,7 @@ fn discard_compiler_outputs(outputs: &RustcOutputs) -> Result<()> {
         .files
         .iter()
         .chain(std::iter::once(&outputs.dep_info))
+        .chain(&outputs.companions)
     {
         match std::fs::remove_file(path) {
             Ok(()) => {}
@@ -2176,6 +2272,19 @@ fn discard_compiler_outputs(outputs: &RustcOutputs) -> Result<()> {
     }
     if !failures.is_empty() {
         bail!("{}", failures.join("; "));
+    }
+    Ok(())
+}
+
+/// Remove those lists of `-Zinterface-hash` that `unwanted` names.
+fn remove_companions(outputs: &RustcOutputs, unwanted: impl Fn(&Path) -> bool) -> Result<()> {
+    for path in outputs.companions.iter().filter(|path| unwanted(path)) {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).wrap_err_with(|| format!("failed to remove {}", path.display()));
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -3773,6 +3882,7 @@ fn current_manifest_inputs(
             &compilation.portable.mappings,
             session::file_digest_cache(),
         )?;
+        let discovered = with_upstream_crates(compilation, discovered)?;
         let now = compilation.invocation.prediction(&context, &discovered)?;
         Ok(
             (now.inputs == recorded.inputs && now.environment == recorded.environment)
@@ -4539,11 +4649,290 @@ fn action_from_parsed_dep_info(
         &portable.mappings,
         session::file_digest_cache(),
     )?;
+    let discovered = with_upstream_crates(compilation, discovered)?;
     let mut context = base_action_context(compilation.rustc, working_dir, portable, invocation)?;
     discovered.clone().apply_to(&mut context)?;
     crate::proc_macro_identity::apply(&mut context.inputs);
     let candidates = ActionCandidates::build(compilation, context, aliases)?;
     Ok((candidates, discovered))
+}
+
+/// Add the crates that rustc loads through others, where their contents do not
+/// show in the metadata of the ones it is given: with `-Zinterface-hash`.
+fn with_upstream_crates(
+    compilation: &Compilation<'_>,
+    discovered: DiscoveredInputs,
+) -> Result<DiscoveredInputs> {
+    let invocation = compilation.invocation;
+    let outputs = invocation.outputs(compilation.working_dir)?;
+    let crates = invocation.upstream_crates(compilation.working_dir, &outputs)?;
+    Ok(discovered.with_upstream_crates(crates, session::file_digest_cache())?)
+}
+
+/// The interface key that this compilation would have if it read what
+/// `witness` did.
+fn interface_action(
+    compilation: &Compilation<'_>,
+    witness: &InterfaceWitness,
+    incremental_state: Option<String>,
+) -> Result<(RustcAction, DiscoveredInputs)> {
+    let _phase = crate::phase_timing::phase("key");
+    let discovered = witness.inputs().discover(
+        compilation.working_dir,
+        &compilation.portable.mappings,
+        session::file_digest_cache(),
+    )?;
+    let mut context = base_action_context(
+        compilation.rustc,
+        compilation.working_dir,
+        compilation.portable,
+        compilation.invocation,
+    )?;
+    discovered.clone().apply_to(&mut context)?;
+    crate::proc_macro_identity::apply(&mut context.inputs);
+    let action = compilation.invocation.interface_action(
+        context,
+        witness,
+        incremental_state,
+        &Rc::default(),
+    )?;
+    Ok((action, discovered))
+}
+
+/// Find a result that read nothing which has changed since, and restore it if
+/// `restore` is set.
+///
+/// Best-effort: whatever is wrong with a witness or a result, the crate can
+/// still be compiled.
+fn find_by_interface(
+    compilation: &Compilation<'_>,
+    outputs: &RustcOutputs,
+    incremental_state: Option<&String>,
+    restore: bool,
+    unit_kind: Option<&str>,
+) -> Option<(CachedCompilation, InterfaceWitness)> {
+    let name = compilation.invocation.crate_name();
+    let witnesses = (|| -> Result<Vec<InterfaceWitness>> {
+        Ok(mbx_cache_core::read_interface_witnesses(
+            &session::store_dir()?,
+            &compilation.invocation_digest()?,
+        ))
+    })()
+    .inspect_err(|error| {
+        session::report_shim_debug(&format!("{name} has no interface witnesses: {error:#}"));
+    })
+    .ok()?;
+    let mut tried = BTreeSet::new();
+    for witness in witnesses {
+        let found = interface_action(compilation, &witness, incremental_state.cloned()).and_then(
+            |(action, discovered)| {
+                if !tried.insert(action.digest.clone()) {
+                    return Ok(None);
+                }
+                restore_result(
+                    &action,
+                    outputs,
+                    &discovered,
+                    restore,
+                    &compilation.portable.mappings,
+                    unit_kind,
+                    false,
+                )
+            },
+        );
+        match found {
+            Ok(Some(cached)) => return Some((cached, witness)),
+            Ok(None) => {}
+            Err(error) => session::report_shim_debug(&format!(
+                "{name} was not found by an interface key: {error:#}"
+            )),
+        }
+    }
+    None
+}
+
+/// What [`record_learned_baseline`] does after an exact hit, for a crate that
+/// was restored by its interface key: its sources are those in the restored
+/// dep-info.
+fn record_interface_baseline(compilation: &Compilation<'_>, outputs: &RustcOutputs) {
+    let discovered = RustcDepInfo::read(&outputs.dep_info).and_then(|dep_info| {
+        compilation.invocation.discover_inputs_with_mappings(
+            &dep_info,
+            compilation.working_dir,
+            &compilation.portable.mappings,
+            session::file_digest_cache(),
+        )
+    });
+    match discovered {
+        Ok(discovered) => record_learned_baseline_with_dep_info(
+            compilation,
+            &discovered,
+            Some(&outputs.dep_info),
+            None,
+        ),
+        Err(error) => {
+            session::report_shim_debug(&format!("initial churn state was not recorded: {error}"))
+        }
+    }
+}
+
+/// Store the result of `exact` under its interface key as well, and what this
+/// compilation read, so that a later one can compute that key.
+///
+/// Refused, as an error that says why, wherever rustc did not list everything
+/// that the result depends on.
+fn publish_by_interface(
+    compilation: &Compilation<'_>,
+    outputs: &RustcOutputs,
+    exact: &CacheDigest,
+    discovered: &DiscoveredInputs,
+    stderr: &[u8],
+    timing: &CompileTiming,
+) -> Result<()> {
+    let invocation = compilation.invocation;
+    let mappings = &compilation.portable.mappings;
+    let read = |extension: &str| -> Result<Vec<u8>> {
+        let path = outputs
+            .companion(extension)
+            .ok_or_else(|| eyre::eyre!("rustc writes no .{extension} for it"))?;
+        std::fs::read(path).wrap_err_with(|| format!("rustc wrote no {}", path.display()))
+    };
+    let used = read("used")?;
+    let symbols = invocation
+        .emits_code()
+        .then(|| read("symbols"))
+        .transpose()?;
+    let used_digest = CacheDigest::blake3(&normalize_used_items(&used, mappings));
+    let used = UsedItems::parse(&used)
+        .ok_or_else(|| eyre::eyre!("the list of what it read is damaged"))?;
+    let context = base_action_context(
+        compilation.rustc,
+        compilation.working_dir,
+        compilation.portable,
+        invocation,
+    )?;
+    let quoted = quoted_files(stderr, compilation.working_dir);
+    let witness = invocation
+        .interface_witness(
+            &context,
+            discovered
+                .clone()
+                .with_quoted_files(quoted, session::file_digest_cache())?,
+            &used,
+            used_digest,
+            symbols.as_deref(),
+            &Rc::default(),
+        )?
+        .with_timing(timing.duration_ns, timing.cpu_ns);
+    let (action, _) =
+        interface_action(compilation, &witness, compilation.incremental_state.clone())?;
+
+    let responses = session::request_agent(&[AgentRequest::FindActionResult {
+        action: exact.clone(),
+    }])?;
+    let Some(AgentResponse::ActionResult {
+        result: Some(stored),
+    }) = responses.into_iter().next()
+    else {
+        bail!("its result is not in the store");
+    };
+    let root = stored
+        .output_root
+        .clone()
+        .ok_or_else(|| eyre::eyre!("its result has no outputs"))?;
+    let directory: CacheDirectory =
+        read_canonical_blob(&find_blobs(&[root.clone()])?[0], &root, "output directory")?;
+    // Another checkout's result for the exact key may have been kept instead of
+    // this one. A key may only ever name a result that read what it says.
+    let digest_of = |extension: &str| {
+        let name = outputs.companion(extension)?.file_name()?.to_str()?;
+        let node = directory.files.iter().find(|node| node.name == name)?;
+        Some(&node.digest)
+    };
+    if digest_of("used") != Some(witness.used())
+        || (invocation.emits_code() && digest_of("symbols") != witness.symbols())
+    {
+        bail!("the stored result read something else");
+    }
+
+    let staging = staging_directory()?;
+    let (digest, source) = staged_bytes(staging.path(), "action.json", &action.bytes)?;
+    let responses = session::request_agent(&[
+        AgentRequest::StoreBlob {
+            digest,
+            source,
+            link: false,
+        },
+        AgentRequest::StoreActionResult {
+            result: RemoteActionResult {
+                action: action.digest,
+                ..stored
+            },
+        },
+    ])?;
+    for response in responses {
+        match response {
+            AgentResponse::Stored { .. } | AgentResponse::ActionStored { .. } => {}
+            // Compiled from other bytes that say the same, the results can
+            // differ in the hash of those bytes. Either will do.
+            AgentResponse::Error { message }
+                if message == mbx_cache_core::ACTION_CONFLICT_MESSAGE => {}
+            AgentResponse::Error { message } => bail!(message),
+            _ => bail!("cache agent returned an unexpected publish response"),
+        }
+    }
+    mbx_cache_core::record_interface_witness(
+        &session::store_dir()?,
+        &compilation.invocation_digest()?,
+        witness,
+        InterfaceWitness::is_same_reading,
+    )
+}
+
+/// The files that the compiler's messages quote. A warning about a macro of
+/// another crate shows lines of its source, which nothing else names.
+///
+/// Files that are not there, as those of the standard library, and those of the
+/// toolchain are left out.
+fn quoted_files(stderr: &[u8], working_dir: &Path) -> BTreeSet<PathBuf> {
+    fn collect(value: &serde_json::Value, files: &mut BTreeSet<PathBuf>) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                if let Some(serde_json::Value::String(name)) = fields.get("file_name") {
+                    files.insert(name.into());
+                }
+                fields.values().for_each(|value| collect(value, files));
+            }
+            serde_json::Value::Array(values) => {
+                values.iter().for_each(|value| collect(value, files));
+            }
+            _ => {}
+        }
+    }
+    let mut files = BTreeSet::new();
+    for line in stderr.split(|&byte| byte == b'\n') {
+        if let Ok(message) = serde_json::from_slice::<serde_json::Value>(line) {
+            collect(&message, &mut files);
+        }
+    }
+    files
+        .into_iter()
+        .map(|file| working_dir.join(file))
+        .filter(|file| !file.iter().any(|folder| folder == OsStr::new("rustlib")) && file.is_file())
+        .collect()
+}
+
+/// `.used` with placeholders in place of this machine's paths. Only its text
+/// has any; the numbers after it must stay as they are.
+fn normalize_used_items(bytes: &[u8], mappings: &[PathMapping]) -> Vec<u8> {
+    let (text, keys) = bytes.split_at(UsedItems::text_len(bytes));
+    [normalize_output_text(text, mappings).as_slice(), keys].concat()
+}
+
+/// The reverse of [`normalize_used_items`].
+fn denormalize_used_items(bytes: &[u8], mappings: &[PathMapping]) -> Vec<u8> {
+    let (text, keys) = bytes.split_at(UsedItems::text_len(bytes));
+    [denormalize_output_text(text, mappings).as_slice(), keys].concat()
 }
 
 /// The key of the compilation that just ran, refusing one whose inputs no
@@ -5517,14 +5906,23 @@ fn restore_result(
         // rather than cloned: what belongs on disk is this checkout's spelling
         // of it, with this compilation's environment values, and that is what
         // the verification below must compare against.
-        if destination == outputs.dep_info {
-            let bytes = restore_environment(
+        let rewritten = if destination == outputs.dep_info {
+            Some(restore_environment(
                 &denormalize_output_text(
                     &read_verified_blob(source, &node.digest, "dep-info")?,
                     mappings,
                 ),
                 &discovered.environment,
-            )?;
+            )?)
+        } else if outputs.companion("used") == Some(destination.as_path()) {
+            Some(denormalize_used_items(
+                &read_verified_blob(source, &node.digest, "list of used items")?,
+                mappings,
+            ))
+        } else {
+            None
+        };
+        if let Some(bytes) = rewritten {
             let digest = CacheDigest::blake3(&bytes);
             cached_outputs.push(CachedOutput {
                 path: destination.clone(),
@@ -5625,6 +6023,12 @@ fn restore_result(
     // second pass re-reads every source and upstream rlib per hit, which is
     // most of the restore.
     verify_environment(&discovered.environment)?;
+    if restore_outputs {
+        // A list that this result lacks must not be left from another one.
+        remove_companions(outputs, |path| {
+            !cached_outputs.iter().any(|output| output.path == path)
+        })?;
+    }
     finalize_restored_outputs(staged, restore_outputs)?;
     if restore_outputs {
         record_output_digests_with_sources(&cached_outputs, &restamped_sources);
@@ -5858,6 +6262,77 @@ fn verification_divergence(cached: &CachedCompilation, output: &Output) -> Optio
     None
 }
 
+/// Describe how a result that was found by its interface key differs from what
+/// the compiler has just written. `None` means they are the same.
+///
+/// `incremental` says that this compilation continued from earlier state. Its
+/// code is then split differently, and what it lists as used can include what
+/// only an earlier version read, so neither is compared.
+fn interface_divergence(
+    cached: &CachedCompilation,
+    output: &Output,
+    incremental: bool,
+) -> Option<String> {
+    if !output.status.success() {
+        return Some("the compilation failed".into());
+    }
+    if let Some(difference) =
+        crate::materialize::stream_divergence("standard output", &cached.stdout, &output.stdout)
+            .or_else(|| {
+                crate::materialize::stream_divergence(
+                    "standard error",
+                    &without_rendered(&cached.stderr),
+                    &without_rendered(&output.stderr),
+                )
+            })
+    {
+        return Some(difference);
+    }
+    for expected in &cached.outputs {
+        let extension = expected.path.extension().and_then(OsStr::to_str);
+        if incremental && matches!(extension, Some("rlib" | "used" | "symbols")) {
+            continue;
+        }
+        let name = expected.path.display();
+        let Ok(compiled) = std::fs::read(&expected.path) else {
+            return Some(format!("{name} is missing"));
+        };
+        if CacheDigest::blake3(&compiled) == expected.digest {
+            continue;
+        }
+        // The metadata, and the library with a copy of it, name the contents of
+        // every crate below, which nothing reads but the check that both files
+        // belong together.
+        let same = matches!(extension, Some("rmeta" | "rlib"))
+            && find_blobs(std::slice::from_ref(&expected.digest))
+                .and_then(|paths| read_verified_blob(&paths[0], &expected.digest, "output"))
+                .is_ok_and(|stored| differs_only_in_content_hash(&stored, &compiled));
+        if !same {
+            return Some(format!("{name} has different contents"));
+        }
+    }
+    None
+}
+
+/// Whether two metadata files, or libraries, differ in no more than the hash of
+/// 16 bytes that says what they were compiled from.
+fn differs_only_in_content_hash(left: &[u8], right: &[u8]) -> bool {
+    const CONTENT_HASH: usize = 16;
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut differing = left
+        .iter()
+        .zip(right)
+        .enumerate()
+        .filter(|(_, (left, right))| left != right)
+        .map(|(offset, _)| offset);
+    let Some(first) = differing.next() else {
+        return true;
+    };
+    differing.next_back().unwrap_or(first) - first < CONTENT_HASH
+}
+
 /// Bring the state record of a result's incremental state directory, at
 /// `path` and named `digest`, into the store, checking the directory holds
 /// that record and nothing else.
@@ -5982,6 +6457,11 @@ fn validated_outputs_with_dwarf(
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
+    let mut companions = outputs
+        .companions
+        .iter()
+        .filter_map(|path| Some((path.file_name()?.to_str()?.to_string(), path.clone())))
+        .collect::<BTreeMap<_, _>>();
     let mut files = Vec::with_capacity(directory.files.len());
     let mut dwarf = BTreeSet::new();
     for node in directory.files {
@@ -5993,6 +6473,8 @@ fn validated_outputs_with_dwarf(
                     && dwarf.insert(node.name.clone()))
                 .then(|| (outputs.directory.join(&node.name), false))
             })
+            // Any of these may be missing, which says something as well.
+            .or_else(|| companions.remove(&node.name).map(|path| (path, false)))
             .or_else(|| debug_object(outputs, &node.name).map(|path| (path, false)))
             .ok_or_else(|| eyre::eyre!("cached rustc output is unexpected: {}", node.name))?;
         validate_file_mode(&node, executable)?;
@@ -7060,6 +7542,8 @@ fn link_output_names(crate_type: &str, stem: &str, target: Option<&str>) -> Vec<
 fn output_may_be_linked(unit_kind: Option<&str>, outputs: &RustcOutputs, path: &Path) -> bool {
     // Objects are read by path, and rustc may write one of the same name again.
     !matches!(path.extension().and_then(OsStr::to_str), Some("o" | "dwo"))
+        // Small, and rustc writes them in place.
+        && !outputs.is_companion(path)
         && (!outputs.is_executable(path)
             || matches!(unit_kind, Some("build-script" | "test" | "proc-macro")))
 }
@@ -7112,11 +7596,17 @@ fn publish_result<'a>(
             objects.extend(crate::debug_map::unit_objects(path)?);
         }
     }
+    let companions = outputs
+        .companions
+        .iter()
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
     let output_paths = outputs
         .files
         .iter()
         .chain(std::iter::once(&outputs.dep_info))
-        .chain(&objects);
+        .chain(&objects)
+        .chain(companions);
     let mut files = Vec::with_capacity(outputs.files.len() + 1);
     let mut hashed_outputs = Vec::with_capacity(outputs.files.len());
     // rustc's own outputs that nothing writes again in place: mbx unlinks a
@@ -7139,6 +7629,12 @@ fn publish_result<'a>(
             let normalized =
                 normalize_output_text(&redact_environment(&std::fs::read(path)?), mappings);
             let staged = staged_bytes(staging.path(), "dep-info", &normalized)?;
+            blobs.push(staged.clone());
+            staged.0
+        } else if outputs.companion("used") == Some(path.as_path()) {
+            // Names the crates of this checkout, like the dep-info.
+            let normalized = normalize_used_items(&std::fs::read(path)?, mappings);
+            let staged = staged_bytes(staging.path(), "used-items", &normalized)?;
             blobs.push(staged.clone());
             staged.0
         } else {
@@ -7788,7 +8284,12 @@ fn convergence_plan(
     }
     let replace = fresh
         .iter()
-        .filter(|(name, node)| **name != dep_info && stored[*name].digest != node.digest)
+        .filter(|(name, node)| {
+            // Neither is on disk as it is stored: both name this checkout's files.
+            **name != dep_info
+                && Path::new(name).extension() != Some(OsStr::new("used"))
+                && stored[*name].digest != node.digest
+        })
         .map(|(name, _)| (*name).to_string())
         .collect::<Vec<_>>();
     if replace.is_empty() {

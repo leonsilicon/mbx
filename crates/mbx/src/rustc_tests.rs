@@ -572,6 +572,7 @@ fn private_artifacts_are_recognized_only_while_marked() {
         directory: deps.clone(),
         files: vec![deps.join("libbase-1.rlib"), deps.join("libbase-1.rmeta")],
         dep_info: deps.join("base-1.d"),
+        companions: Vec::new(),
     };
     let links = vec![
         root.path().join("above/src/lib.rs"),
@@ -755,6 +756,7 @@ fn test_outputs(root: &Path) -> RustcOutputs {
         files: vec![directory.join("libdemo.rlib")],
         dep_info: directory.join("demo.d"),
         directory,
+        companions: Vec::new(),
     }
 }
 
@@ -1420,6 +1422,7 @@ fn discards_every_modeled_compiler_output() {
         directory: directory.path().to_path_buf(),
         files: vec![metadata.clone(), library.clone()],
         dep_info: dep_info.clone(),
+        companions: Vec::new(),
     };
 
     discard_compiler_outputs(&outputs).unwrap();
@@ -1428,6 +1431,87 @@ fn discards_every_modeled_compiler_output() {
     assert!(!library.exists());
     assert!(!dep_info.exists());
     discard_compiler_outputs(&outputs).unwrap();
+}
+
+#[test]
+fn only_the_text_of_used_items_names_this_checkout() {
+    let mappings = [PathMapping::new("/checkout/target", "target")];
+    // Keys whose bytes happen to spell the path, or a placeholder.
+    let keys = b"/checkout/target${target}/......";
+    let used = [&b"01 4 /checkout/target/liba.rmeta\n\n"[..], keys].concat();
+    let stored = normalize_used_items(&used, &mappings);
+    assert_eq!(
+        stored,
+        [&b"01 4 ${target}/liba.rmeta\n\n"[..], keys].concat()
+    );
+    assert_eq!(denormalize_used_items(&stored, &mappings), used);
+}
+
+#[test]
+fn results_may_differ_in_nothing_but_the_hash_of_their_contents() {
+    let one = vec![0_u8; 64];
+    let with = |offsets: &[usize]| {
+        let mut other = one.clone();
+        for &offset in offsets {
+            other[offset] = 1;
+        }
+        other
+    };
+    assert!(differs_only_in_content_hash(&one, &one));
+    assert!(differs_only_in_content_hash(&one, &with(&[20])));
+    assert!(differs_only_in_content_hash(&one, &with(&[20, 27, 35])));
+    assert!(!differs_only_in_content_hash(&one, &with(&[20, 36])));
+    assert!(!differs_only_in_content_hash(&one, &one[1..]));
+}
+
+#[test]
+fn a_result_may_lack_the_lists_beside_the_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let mut outputs = test_outputs(root.path());
+    let files = |names: &[&str]| {
+        test_directory(
+            ["libdemo.rlib", "demo.d"]
+                .iter()
+                .chain(names)
+                .map(|name| test_file(name))
+                .collect(),
+        )
+    };
+    // Unexpected without the flag.
+    assert!(validated_outputs(files(&["libdemo.used"]), &outputs).is_err());
+    outputs.companions = ["items", "symbols", "used"]
+        .map(|list| outputs.directory.join("libdemo").with_extension(list))
+        .to_vec();
+    for lists in [
+        &[][..],
+        &["libdemo.used"],
+        &["libdemo.items", "libdemo.used"],
+    ] {
+        let restored = validated_outputs(files(lists), &outputs).unwrap();
+        assert_eq!(restored.len(), 2 + lists.len());
+    }
+    assert!(validated_outputs(files(&["libother.used"]), &outputs).is_err());
+}
+
+#[test]
+fn quoted_files_of_other_crates_are_found() {
+    let root = tempfile::tempdir().unwrap();
+    let std = root.path().join("rustlib/src");
+    std::fs::create_dir_all(&std).unwrap();
+    for file in ["macros.rs", "nested.rs", "rustlib/src/std.rs"] {
+        std::fs::write(root.path().join(file), "").unwrap();
+    }
+    let message = serde_json::json!({
+        "spans": [
+            { "file_name": "macros.rs", "expansion": { "span": { "file_name": "nested.rs" } } },
+            { "file_name": std.join("std.rs") },
+            { "file_name": "/rustc/abc/library/core/src/lib.rs" },
+        ],
+    });
+    assert_eq!(
+        quoted_files(format!("text\n{message}\n").as_bytes(), root.path()),
+        BTreeSet::from(["macros.rs", "nested.rs"].map(|file| root.path().join(file)))
+    );
 }
 
 #[test]
@@ -2727,6 +2811,7 @@ fn only_outputs_nobody_addresses_may_be_restored_by_link() {
             PathBuf::from("/target/debug/deps/app-0123"),
         ],
         dep_info: PathBuf::from("/target/debug/deps/app-0123.d"),
+        companions: Vec::new(),
     };
     let rlib = Path::new("/target/debug/deps/libapp-0123.rlib");
     let rmeta = Path::new("/target/debug/deps/libapp-0123.rmeta");

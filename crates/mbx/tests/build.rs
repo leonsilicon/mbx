@@ -67,6 +67,9 @@ impl Drop for BuildChildGuard {
 
 #[path = "build/baseline_state.rs"]
 mod baseline_state;
+#[cfg(unix)]
+#[path = "build/interface_keys.rs"]
+mod interface_keys;
 #[path = "build/out_dir_state.rs"]
 mod out_dir_state;
 #[cfg(unix)]

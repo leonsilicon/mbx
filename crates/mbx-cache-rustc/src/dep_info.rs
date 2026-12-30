@@ -151,6 +151,9 @@ pub struct DiscoveredInputs {
     /// What collecting native inputs traversed. Its timestamps guard changes
     /// made during compilation that leave only old files behind.
     native_walk: NativeWalk,
+    /// Inputs added by [`Self::with_upstream_crates`] or [`Self::with_quoted_files`],
+    /// whose modification time says nothing about this compilation.
+    untimed: BTreeSet<PathBuf>,
 }
 
 /// The directories and traversed symlink aliases a native search scan depended on.
@@ -443,7 +446,79 @@ impl DiscoveredInputs {
             identities,
             native_only: BTreeSet::new(),
             native_walk: NativeWalk::default(),
+            untimed: BTreeSet::new(),
         })
+    }
+
+    /// Add the crates that rustc loaded without the command line naming them.
+    ///
+    /// With `-Zinterface-hash`, the metadata of a crate can stay the same while
+    /// a crate below it changes, and this compilation may have read that one
+    /// through it. An exact key therefore names the contents of all of them.
+    ///
+    /// Their modification times are not compared with the compiler's start: a
+    /// restore in another checkout can touch a file that both share, and Cargo
+    /// never rebuilds a crate while one that depends on it compiles.
+    pub fn with_upstream_crates(
+        self,
+        crates: BTreeSet<PathBuf>,
+        digests: &dyn FileDigestCache,
+    ) -> Result<Self, BypassReason> {
+        self.extended(crates, digests)
+    }
+
+    /// Add files that the compiler's messages quote, which belong to other
+    /// crates and are named by nothing else.
+    pub fn with_quoted_files(
+        self,
+        files: BTreeSet<PathBuf>,
+        digests: &dyn FileDigestCache,
+    ) -> Result<Self, BypassReason> {
+        self.extended(files, digests)
+    }
+
+    fn extended(
+        mut self,
+        paths: BTreeSet<PathBuf>,
+        digests: &dyn FileDigestCache,
+    ) -> Result<Self, BypassReason> {
+        let known = self
+            .inputs
+            .iter()
+            .map(|input| input.path.clone())
+            .collect::<BTreeSet<_>>();
+        let paths = paths
+            .into_iter()
+            .map(|path| normalize_components(&self.working_dir.join(path)))
+            .filter(|path| !known.contains(path))
+            .collect::<BTreeSet<_>>();
+        if paths.is_empty() {
+            return Ok(self);
+        }
+        let more = Self::from_paths_with_metadata(
+            &self.working_dir,
+            paths.clone(),
+            BTreeMap::new(),
+            digests,
+            &mut BTreeMap::new(),
+        )?;
+        self.inputs.extend(more.inputs);
+        self.identities.extend(more.identities);
+        self.untimed.extend(paths);
+        Ok(self)
+    }
+
+    /// Leave out these files, which an interface key describes in another way.
+    pub fn without(mut self, paths: &BTreeSet<PathBuf>) -> Self {
+        let (inputs, identities) = self
+            .inputs
+            .into_iter()
+            .zip(self.identities)
+            .filter(|(input, _)| !paths.contains(&input.path))
+            .unzip();
+        self.inputs = inputs;
+        self.identities = identities;
+        self
     }
 
     /// Mark inputs that were found only by scanning native search directories.
@@ -533,6 +608,9 @@ impl DiscoveredInputs {
             let Some(started_at) = started_at else {
                 continue;
             };
+            if self.untimed.contains(&input.path) {
+                continue;
+            }
             let metadata =
                 std::fs::metadata(&input.path).map_err(|error| BypassReason::InputRead {
                     path: input.path.clone(),

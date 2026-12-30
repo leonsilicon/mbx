@@ -33,6 +33,25 @@ pub struct CompileMetadata {
     /// compilation, when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_state: Option<SharedStateMetrics>,
+    /// What an interface key found after the exact key found nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<InterfaceOutcome>,
+}
+
+/// What came of a result that was found by its interface key: by what the
+/// crate read of the crates below it, rather than by their contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum InterfaceOutcome {
+    /// It was restored.
+    Hit,
+    /// The crate was compiled all the same, to the same result.
+    ShadowMatch,
+    /// The crate was compiled all the same, to another result.
+    ShadowMismatch {
+        /// The first thing that differs.
+        difference: String,
+    },
 }
 
 /// Incremental state a compilation fetched from, or stored with, its cached

@@ -10,7 +10,7 @@ use mbx_cache_core::{
     ActionPrediction, AgentRequest, AgentResponse, CacheDigest, CacheDirectory, CacheFileNode,
     RemoteActionResult, RustcMetadata, canonical_json,
 };
-use mbx_cache_rustc::{RustcDepInfo, RustcInvocation};
+use mbx_cache_rustc::{RustcDepInfo, RustcInvocation, upstream_crates};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -855,9 +855,11 @@ fn collect_argument_inputs(
         "--theme",
         "--with-examples",
     ];
+    let mut externs = Vec::new();
     let mut index = 0;
     while index < arguments.len() {
         let text = arguments[index].to_string_lossy();
+        let is_extern = text == "--extern" || text.starts_with("--extern=");
         let path = if text == "--extern" {
             index += 1;
             let value = arguments
@@ -889,8 +891,19 @@ fn collect_argument_inputs(
                 normalize(&std::path::absolute(path)?.to_string_lossy(), mappings),
                 CacheDigest::blake3_file(path)?,
             );
+            if is_extern {
+                externs.push(std::path::absolute(path)?);
+            }
         }
         index += 1;
+    }
+    // Compiled with `-Zinterface-hash`, a crate no longer shows in its own
+    // metadata what changed below it, and rustdoc reads through it.
+    for path in upstream_crates(externs, false)? {
+        inputs.insert(
+            normalize(&path.to_string_lossy(), mappings),
+            CacheDigest::blake3_file(&path)?,
+        );
     }
     Ok(())
 }

@@ -51,6 +51,15 @@ pub struct AgentStats {
     pub private_state_existing_compilations: u64,
     /// Compilations that kept incremental state but had none to start from.
     pub private_state_cold_compilations: u64,
+    /// Hits, counted in [`Self::hits`] too, that had no result for their exact
+    /// key and were found by what the crate read of the crates below it.
+    pub interface_hits: u64,
+    /// Compilations that ran although such a result existed, and wrote the
+    /// same.
+    pub interface_shadow_matches: u64,
+    /// Compilations that ran although such a result existed, and wrote
+    /// something else.
+    pub interface_shadow_mismatches: u64,
     /// Packed incremental state read from the local store or downloaded.
     pub shared_state_fetched_bytes: u64,
     /// Cumulative time spent fetching packed incremental state.

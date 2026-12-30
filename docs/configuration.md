@@ -79,7 +79,47 @@ accept values such as `30s`, `15m`, `1h`, and `30d`.
 | Keep private incremental state from the first compilation | `mbx settings set eager_incremental true`; [incremental builds](/incremental#eager-incremental-reuse) |
 | Carry incremental state between CI runners | On by default in CI; `MBX_SHARED_INCREMENTAL=0` turns it off; [incremental builds](/incremental#carry-state-in-the-cache) |
 | Bound private incremental state across checkouts | `mbx settings set gc.incremental_max_size 30GiB`; [incremental builds](/incremental#storage-and-collection) |
+| Restore a crate when nothing it reads of a changed dependency has changed | `MBX_INTERFACE_KEYS=1`, with a compiler that has `-Zinterface-hash`; [interface keys](#interface-keys) |
 | Compare restored outputs with fresh compilations | `MBX_VERIFY=1`; [troubleshooting](/troubleshooting#verify-mode) |
+
+## Interface keys
+
+A crate's cache key names the contents of the crates below it, so an edit to a
+private function compiles everything above that crate again. With
+[rustc-vrcode](https://github.com/leonsilicon/rustc-vrcode) and
+`-Zinterface-hash` in `RUSTFLAGS`, the compiler lists what each crate offers
+(`.items`), what it read of others (`.used`), and which of their symbols its code
+needs (`.symbols`). mbx stores these files with the results. For a library it also
+stores a second key, the interface key, which names only what the library read.
+
+`MBX_INTERFACE_KEYS` decides what happens when no result has the exact key:
+
+| Value | Effect |
+| --- | --- |
+| `1` | Restore the result with the interface key |
+| `shadow` | Look it up, compile all the same, and report whether both are the same |
+| unset | Only store results under both keys |
+| `0` | Neither look up nor store interface keys |
+
+It is read from the environment only. Without `-Zinterface-hash` it has no effect,
+and all keys stay as they are.
+
+- Only libraries have an interface key. Programs, test harnesses, proc macros, and
+  `cdylib`, `staticlib` and `dylib` crates are only found by their exact key. So is a
+  library whose `.symbols` file the compiler left out.
+- With the flag, exact keys name every crate that is loaded, not only the direct
+  dependencies, because the metadata of a restored crate no longer shows what
+  changed below it.
+- What earlier compilations read is kept for 14 days in this machine's store. It is
+  not sent to a [remote cache](/remote-cache).
+- A crate compiled with [private incremental state](/incremental) is not stored,
+  under either key.
+
+The [JSON build report](/cache-results#json-build-report) counts `interface_hits`,
+`interface_shadow_matches` and `interface_shadow_mismatches`. The session's events
+have `interface_hit`, `interface_shadow_match` and `interface_shadow_mismatch` with
+the crate, and `mbx explain --last` lists them. A mismatch is also a warning that
+names the first difference.
 
 <span id="managed-linkers"></span>
 <span id="machine-wide-compile-scheduling"></span>

@@ -42,7 +42,9 @@ use std::rc::Rc;
 use thiserror::Error;
 
 mod dep_info;
+mod interface;
 
+pub use interface::{InterfaceWitness, UsedCrate, UsedItems, is_toolchain_crate, upstream_crates};
 pub use mbx_cache_core::PathAliases;
 
 const NIX_STORE_ROOT: &str = "/nix/store";
@@ -492,6 +494,11 @@ pub struct RustcInvocation {
     /// does not describe, and not a built-in target.
     custom_target: bool,
     link_output: LinkOutput,
+    /// Whether `-Zinterface-hash` is on.
+    interface_hash: bool,
+    /// Whether a result may be found by what it read of the crates below it;
+    /// see [`RustcInvocation::has_interface_key`].
+    interface_key: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -552,6 +559,11 @@ pub struct RustcOutputs {
     pub files: Vec<PathBuf>,
     /// Dep-info file used for precise input discovery.
     pub dep_info: PathBuf,
+    /// What `-Zinterface-hash` writes beside the metadata: `.items`, `.used`
+    /// and `.symbols`. rustc leaves one out where it has nothing true to say,
+    /// so any of them may be missing after a successful compilation. Empty
+    /// without that flag.
+    pub companions: Vec<PathBuf>,
 }
 
 impl RustcInvocation {
@@ -966,6 +978,50 @@ impl RustcInvocation {
         })
     }
 
+    /// Whether rustc was asked to list, item by item, what this crate offers
+    /// and what it read of others (`-Zinterface-hash`).
+    ///
+    /// The crate hash (SVH) of such a crate does not cover its contents, so a
+    /// key has to name every crate that was loaded, and not only the direct
+    /// ones: see [`RustcInvocation::upstream_crates`].
+    pub fn hashes_interfaces(&self) -> bool {
+        self.interface_hash
+    }
+
+    /// Whether a result of this invocation may be found by an interface key.
+    ///
+    /// Only for a library compiled with `-Zinterface-hash` that emits its
+    /// metadata, as an rlib or alone. A program, a shared or static library, a
+    /// proc macro and a test harness contain the code of the crates below
+    /// them, or run it, so they are only ever found by their exact key.
+    pub fn has_interface_key(&self) -> bool {
+        self.interface_key
+    }
+
+    /// Whether the compilation generates code, which can need symbols that no
+    /// list of read items names.
+    pub fn emits_code(&self) -> bool {
+        self.emits.iter().any(|emit| emit.kind == "link")
+    }
+
+    /// Whether the result contains the code of the crates below it.
+    pub fn links_upstream_code(&self) -> bool {
+        self.link_output != LinkOutput::Library
+    }
+
+    fn writes_companions(&self) -> bool {
+        self.interface_hash
+            && matches!(
+                self.link_output,
+                LinkOutput::Library | LinkOutput::NativeProcMacro
+            )
+    }
+
+    /// The `--extern` artifacts, as absolute paths.
+    pub fn extern_artifacts(&self, working_dir: &Path) -> BTreeSet<PathBuf> {
+        self.linked_artifacts(working_dir)
+    }
+
     fn linked_artifacts(&self, working_dir: &Path) -> BTreeSet<PathBuf> {
         self.arguments
             .iter()
@@ -996,7 +1052,9 @@ impl RustcInvocation {
             .inputs
             .iter()
             .filter(|input| {
-                !linked.contains(input.path.as_path()) && !discovered.is_native_only(&input.path)
+                !linked.contains(input.path.as_path())
+                    && !discovered.is_native_only(&input.path)
+                    && !(self.interface_hash && interface::is_crate_artifact(&input.path))
             })
             .map(|input| (input.path.as_path(), &input.digest))
             .collect::<BTreeMap<_, _>>();
@@ -1047,6 +1105,11 @@ impl RustcInvocation {
         }
         let mut files = BTreeSet::new();
         let mut dep_info = None;
+        // rustc names the lists after the metadata, also where it writes none.
+        let mut metadata = output_directory.join(format!(
+            "lib{}{}.rmeta",
+            self.crate_name, self.extra_filename
+        ));
         for emit in &self.emits {
             if emit.kind == "dep-info" {
                 let path = emit.path.as_ref().map_or_else(
@@ -1126,6 +1189,9 @@ impl RustcInvocation {
                 files.insert(path.with_extension("lib"));
                 files.insert(path.with_extension("exp"));
             }
+            if emit.kind == "metadata" {
+                metadata.clone_from(&path);
+            }
             files.insert(path);
         }
         let dep_info = dep_info.ok_or(BypassReason::NoDepInfo)?;
@@ -1136,6 +1202,14 @@ impl RustcInvocation {
             directory: output_directory,
             files: files.into_iter().collect(),
             dep_info,
+            companions: if self.writes_companions() {
+                COMPANION_EXTENSIONS
+                    .iter()
+                    .map(|extension| metadata.with_extension(extension))
+                    .collect()
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -1313,7 +1387,23 @@ pub fn is_build_script_crate_name(crate_name: &str) -> bool {
         .is_some_and(|stem| !stem.is_empty())
 }
 
+/// The extensions of [`RustcOutputs::companions`].
+const COMPANION_EXTENSIONS: [&str; 3] = ["items", "symbols", "used"];
+
 impl RustcOutputs {
+    /// The companion with this extension, if this compilation can write one.
+    pub fn companion(&self, extension: &str) -> Option<&Path> {
+        self.companions
+            .iter()
+            .map(PathBuf::as_path)
+            .find(|path| path.extension() == Some(OsStr::new(extension)))
+    }
+
+    /// Whether `path` is one of [`Self::companions`].
+    pub fn is_companion(&self, path: &Path) -> bool {
+        self.companions.iter().any(|companion| companion == path)
+    }
+
     /// The linked executable Cargo will run as a build script, when this is a
     /// build-script compilation.
     ///
@@ -1732,6 +1822,10 @@ struct ActionDescriptor {
     /// other key's bytes as they were before this field existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     incremental_state: Option<String>,
+    /// What the result read of the crates below it, in an interface key. An
+    /// exact key has no such field, so neither can ever equal the other.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interface: Option<interface::InterfaceDescriptor>,
 }
 
 #[derive(Serialize)]
@@ -1913,6 +2007,19 @@ impl<'a> Parser<'a> {
         let source = self.source.clone().ok_or(BypassReason::MissingInput)?;
         let link_output = self.classify()?;
         self.require_native_libraries(link_output)?;
+        let interface_hash = self.interface_hash();
+        let interface_key = interface_hash
+            && !self.test
+            && !self.crate_types.is_empty()
+            && self
+                .crate_types
+                .iter()
+                .all(|crate_type| matches!(crate_type.as_str(), "lib" | "rlib"))
+            && self.emits.iter().any(|emit| emit.kind == "metadata")
+            && self
+                .emits
+                .iter()
+                .all(|emit| matches!(emit.kind.as_str(), "dep-info" | "link" | "metadata"));
         let crate_name = self.crate_name.clone().map_or_else(
             || {
                 source
@@ -1942,7 +2049,23 @@ impl<'a> Parser<'a> {
             target: self.target,
             custom_target,
             link_output,
+            interface_hash,
+            interface_key,
         })
+    }
+
+    /// Whether `-Zinterface-hash` is on. The last one wins, as in rustc.
+    fn interface_hash(&self) -> bool {
+        self.parsed
+            .iter()
+            .rev()
+            .find_map(|argument| match argument {
+                Argument::Plain(value) => value
+                    .strip_prefix("-Zinterface-hash")
+                    .filter(|value| value.is_empty() || value.starts_with('=')),
+                _ => None,
+            })
+            .is_some_and(|value| !matches!(value, "=n" | "=no" | "=off" | "=false"))
     }
 
     fn current(&self) -> Result<&str, BypassReason> {
@@ -2242,6 +2365,20 @@ impl<'a> Parser<'a> {
             // so it changes the metadata and the code. A plain switch for
             // rustc; the exact spelling stays in the key.
             if name == "hint-mostly-unused" {
+                return match value {
+                    None | Some("y" | "yes" | "on" | "true" | "n" | "no" | "off" | "false") => {
+                        self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                        Ok(())
+                    }
+                    Some("") => Err(BypassReason::MissingValue(format!("-Z{name}"))),
+                    Some(_) => Err(BypassReason::UnknownFlag(format!("-Z{option}"))),
+                };
+            }
+            // Of rustc-vrcode, a rustc with patches. The first lists what a
+            // crate offers and what it read of others, and takes the contents
+            // out of the crate hash; the second names impls so that a new one
+            // does not rename the rest. Both change the metadata.
+            if matches!(name, "interface-hash" | "stable-impl-numbers") {
                 return match value {
                     None | Some("y" | "yes" | "on" | "true" | "n" | "no" | "off" | "false") => {
                         self.parsed.push(Argument::Plain(format!("-Z{option}")));
@@ -3542,6 +3679,7 @@ struct ActionBuilder<'a> {
     aliases: Rc<PathAliases>,
     linker: Option<LinkerIdentity>,
     incremental_state: Option<String>,
+    interface: Option<interface::InterfaceDescriptor>,
 }
 
 impl<'a> ActionBuilder<'a> {
@@ -3551,6 +3689,7 @@ impl<'a> ActionBuilder<'a> {
         Self {
             linker: None,
             incremental_state: None,
+            interface: None,
             invocation,
             store_root: NIX_STORE_ROOT,
             mappings,
@@ -3574,8 +3713,27 @@ impl<'a> ActionBuilder<'a> {
         self
     }
 
+    fn reading(mut self, interface: interface::InterfaceDescriptor) -> Self {
+        self.interface = Some(interface);
+        self
+    }
+
+    /// Whether `path` is an artifact that an interface key describes by what
+    /// was read of it, or leaves out because rustc never loaded it.
+    fn is_described_by_interface(&self, path: &Path) -> bool {
+        self.interface.is_some()
+            && self.invocation.arguments.iter().any(|argument| {
+                matches!(argument, Argument::Extern { path: Some(artifact), .. } if artifact == path)
+            })
+    }
+
     fn build(self) -> Result<RustcAction, BypassReason> {
         self.validate_mappings()?;
+        if self.interface.is_some() && !self.invocation.interface_key {
+            return Err(BypassReason::UnsupportedCrateType(
+                "an interface key is only for a library".into(),
+            ));
+        }
         let invocation = self.invocation_descriptor()?;
         let environment = self.environment_descriptor()?;
 
@@ -3598,6 +3756,7 @@ impl<'a> ActionBuilder<'a> {
             .invocation
             .required_inputs
             .iter()
+            .filter(|path| !self.is_described_by_interface(path))
             .map(|path| self.normalize_input_path_with_prefixes(path, &native_prefixes))
             .collect::<Result<BTreeSet<_>, _>>()?;
         if let Some(missing) = required.iter().find(|path| !inputs.contains_key(*path)) {
@@ -3629,6 +3788,7 @@ impl<'a> ActionBuilder<'a> {
             inputs,
             linker: self.linker.clone(),
             incremental_state: self.incremental_state.clone(),
+            interface: self.interface.clone(),
         };
         let bytes = canonical_json(&descriptor)
             .map_err(|error| BypassReason::Serialization(error.to_string()))?;

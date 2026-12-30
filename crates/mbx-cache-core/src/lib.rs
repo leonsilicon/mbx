@@ -60,13 +60,15 @@ pub use agent::{
     AgentRequest, AgentResponse, AgentStats, COMPILATION_RECORDED, COMPILATION_UNCONSULTED,
     CacheAgent, CompilationRecord, CompileMetadata, CompilerStats, FileDigestCache,
     FileDigestResolution, FileDigestScope, FileIdentity, FileObjectIdentity, FileSnapshot,
-    HitSourceStats, IncrementalState, NoFileDigestCache, PinnedFile, PinnedState,
-    RecordedFileDigest, RestoreStats, SharedStateMetrics, TASK_MANIFEST_GENERATION,
-    ValidatedFileDigest, WrapperSpan, WrapperTiming, compiler_record_dir, compiler_record_path,
-    decode_task_manifest_bin, digest_file, digest_file_validated, encode_task_manifest_bin,
-    generation_task_identity, is_task_identity, merge_task_action_predictions,
-    published_prediction_dir, published_prediction_path, read_task_manifest, task_manifest_actions,
-    task_manifest_exists, task_manifest_index_dir, task_manifest_index_path, write_task_manifest,
+    HitSourceStats, IncrementalState, InterfaceOutcome, MAX_INTERFACE_WITNESSES, NoFileDigestCache,
+    PinnedFile, PinnedState, RecordedFileDigest, RestoreStats, SharedStateMetrics,
+    TASK_MANIFEST_GENERATION, ValidatedFileDigest, WrapperSpan, WrapperTiming, compiler_record_dir,
+    compiler_record_path, decode_task_manifest_bin, digest_file, digest_file_validated,
+    encode_task_manifest_bin, generation_task_identity, interface_witness_dir,
+    interface_witness_path, is_task_identity, merge_task_action_predictions,
+    published_prediction_dir, published_prediction_path, read_interface_witnesses,
+    read_task_manifest, record_interface_witness, task_manifest_actions, task_manifest_exists,
+    task_manifest_index_dir, task_manifest_index_path, write_task_manifest,
 };
 pub use client::BlockingAgentClient;
 pub use imds::{InstanceRoleCredentials, TemporaryCredentials};

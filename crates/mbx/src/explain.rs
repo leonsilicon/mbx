@@ -504,6 +504,10 @@ fn display_last(
         crate::session::note("  raise MBX_EVENTS_MAX_SIZE and build again to record all of it");
     }
 
+    for line in interface_lines(&session.events) {
+        crate::session::note(&line);
+    }
+
     // The lookups match the C adapter's. A header search variable counts as
     // set only while its value is one the adapter bypasses on, and an MSVC
     // variable only while the adapter can decode it.
@@ -588,6 +592,57 @@ fn display_last(
             )
         });
     }
+}
+
+/// What interface keys found: the crates that were restored by one, and those
+/// that were compiled all the same to check it, the wrong ones first.
+fn interface_lines(events: &[SessionEvent]) -> Vec<String> {
+    let name = |crate_name: &Option<String>| {
+        crate_name
+            .clone()
+            .unwrap_or_else(|| "<unknown crate>".to_string())
+    };
+    let (mut hits, mut matches, mut mismatches) = (Vec::new(), Vec::new(), Vec::new());
+    for event in events {
+        match event {
+            SessionEvent::InterfaceHit { crate_name, .. } => hits.push(name(crate_name)),
+            SessionEvent::InterfaceShadowMatch { crate_name, .. } => {
+                matches.push(name(crate_name));
+            }
+            SessionEvent::InterfaceShadowMismatch {
+                crate_name,
+                difference,
+                ..
+            } => mismatches.push(format!("  {}: {difference}", name(crate_name))),
+            _ => {}
+        }
+    }
+    let mut lines = Vec::new();
+    if !mismatches.is_empty() {
+        lines.push(
+            "\ninterface_shadow_mismatch: an interface key found another result than the compiler's"
+                .to_string(),
+        );
+        lines.append(&mut mismatches);
+    }
+    for (event, meaning, crates) in [
+        (
+            "interface_hit",
+            "restored, as nothing that they read has changed",
+            hits,
+        ),
+        (
+            "interface_shadow_match",
+            "compiled, to the result that an interface key found",
+            matches,
+        ),
+    ] {
+        if !crates.is_empty() {
+            lines.push(format!("\n{event}: {meaning}"));
+            lines.extend(crates.into_iter().map(|name| format!("  {name}")));
+        }
+    }
+    lines
 }
 
 /// Compilations that ran without a lookup, recorded their key, and have no
@@ -1342,6 +1397,55 @@ pub(crate) fn guidance(kind: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_interface_keys_found_is_listed_with_the_wrong_ones_first() {
+        let crate_name = |name: &str| Some(name.to_string());
+        let (v, ts_ms) = (1, 0);
+        let events = [
+            SessionEvent::InterfaceHit {
+                v,
+                ts_ms,
+                crate_name: crate_name("restored"),
+            },
+            SessionEvent::InterfaceShadowMatch {
+                v,
+                ts_ms,
+                crate_name: crate_name("checked"),
+            },
+            SessionEvent::InterfaceShadowMismatch {
+                v,
+                ts_ms,
+                crate_name: crate_name("wrong"),
+                difference: "libwrong.rlib has different contents".into(),
+            },
+        ];
+        assert_eq!(
+            interface_lines(&events),
+            [
+                "\ninterface_shadow_mismatch: an interface key found another result than the compiler's",
+                "  wrong: libwrong.rlib has different contents",
+                "\ninterface_hit: restored, as nothing that they read has changed",
+                "  restored",
+                "\ninterface_shadow_match: compiled, to the result that an interface key found",
+                "  checked",
+            ]
+        );
+        assert!(interface_lines(&[]).is_empty());
+        // The names that other programs look for.
+        let names = events
+            .iter()
+            .map(|event| serde_json::to_value(event).unwrap()["type"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "interface_hit",
+                "interface_shadow_match",
+                "interface_shadow_mismatch"
+            ]
+        );
+    }
 
     fn recorded_keys<const N: usize>(
         entries: [((String, String), ActionDiagnostic); N],

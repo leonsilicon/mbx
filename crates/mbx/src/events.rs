@@ -87,6 +87,32 @@ pub(crate) enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         incremental: Option<bool>,
     },
+    /// The crate of the next row had no result for its exact key and was
+    /// restored by its interface key.
+    InterfaceHit {
+        v: u8,
+        ts_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crate_name: Option<String>,
+    },
+    /// The crate of the next row could have been restored by its interface key.
+    /// It was compiled all the same, to the same result.
+    InterfaceShadowMatch {
+        v: u8,
+        ts_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crate_name: Option<String>,
+    },
+    /// The crate of the next row could have been restored by its interface key,
+    /// and that would have been wrong: compiled, it became something else.
+    InterfaceShadowMismatch {
+        v: u8,
+        ts_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crate_name: Option<String>,
+        /// The first thing that differs.
+        difference: String,
+    },
     /// The stream hit its size cap. Counters continue; rows stop.
     Truncated { v: u8, ts_ms: u64 },
     /// The build ended, and these were its totals.
@@ -415,6 +441,36 @@ impl EventWriter {
             diagnostic,
             metadata: Box::new(metadata.unwrap_or_default()),
             incremental,
+        });
+    }
+
+    /// Record what an interface key found for a crate.
+    pub(crate) fn interface(
+        &self,
+        outcome: mbx_cache_core::InterfaceOutcome,
+        crate_name: Option<String>,
+    ) {
+        use mbx_cache_core::InterfaceOutcome;
+        let (v, ts_ms) = (EVENT_VERSION, now_ms());
+        self.write(&match outcome {
+            InterfaceOutcome::Hit => SessionEvent::InterfaceHit {
+                v,
+                ts_ms,
+                crate_name,
+            },
+            InterfaceOutcome::ShadowMatch => SessionEvent::InterfaceShadowMatch {
+                v,
+                ts_ms,
+                crate_name,
+            },
+            InterfaceOutcome::ShadowMismatch { difference } => {
+                SessionEvent::InterfaceShadowMismatch {
+                    v,
+                    ts_ms,
+                    crate_name,
+                    difference,
+                }
+            }
         });
     }
 
