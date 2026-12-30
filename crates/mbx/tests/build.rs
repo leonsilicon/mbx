@@ -1987,6 +1987,63 @@ fn a_group_export_after_a_workspace_state_restore_keeps_cargo_fresh_actions() {
 }
 
 #[test]
+fn an_export_without_workspace_state_still_has_every_action() {
+    let source_store = tempfile::tempdir().unwrap();
+    let destination_store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let group = "without-state";
+    build_with(
+        project.path(),
+        source_store.path(),
+        &reports.path().join("source.json"),
+        &[
+            (mbx::session::CACHE_EXPORT_GROUP_ENV, group),
+            ("MBX_LEARNED_INCREMENTAL", "0"),
+        ],
+    );
+    let bundle = reports.path().join("bundle");
+    let export = mbx_command()
+        .current_dir(project.path())
+        .args(["cache", "export", "--no-workspace-state", "--group", group])
+        .args(["--format", "directory"])
+        .arg(&bundle)
+        .env("MBX_CACHE_DIR", source_store.path())
+        .output()
+        .unwrap();
+    assert!(
+        export.status.success(),
+        "export failed: {}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(bundle.join("mbx-cache-export-v1.json")).unwrap())
+            .unwrap();
+    let attachments = manifest["attachments"].as_object();
+    assert!(attachments.is_none_or(|it| it.is_empty()), "{manifest}");
+    wipe_target(project.path());
+
+    let import = mbx_command()
+        .current_dir(project.path())
+        .args(["cache", "import"])
+        .arg(&bundle)
+        .env("MBX_CACHE_DIR", destination_store.path())
+        .output()
+        .unwrap();
+    assert!(import.status.success());
+    assert!(!String::from_utf8_lossy(&import.stdout).contains("restored Cargo workspace state"));
+    let (imported, _) = build_with(
+        project.path(),
+        destination_store.path(),
+        &reports.path().join("imported.json"),
+        &[("MBX_LEARNED_INCREMENTAL", "0")],
+    );
+    assert!(count(&imported, "hits") > 0, "{imported}");
+    assert_eq!(count(&imported, "misses"), 0, "{imported}");
+}
+
+#[test]
 fn an_import_that_restores_nothing_forgets_a_restore_whose_target_is_gone() {
     let source_store = tempfile::tempdir().unwrap();
     let store = tempfile::tempdir().unwrap();

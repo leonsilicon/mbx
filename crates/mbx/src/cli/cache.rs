@@ -95,6 +95,13 @@ pub(super) struct ExportArgs {
     /// the GitHub Actions cache; a tar there would write every byte twice.
     #[usage(long, value_name = "FORMAT", default = "tar")]
     format: String,
+    /// Leave out Cargo's scheduler state, and with it the archive of each target
+    /// directory.
+    ///
+    /// For an importer that has target directories of its own and only needs the
+    /// compiled crates. The state can be larger than all of them together.
+    #[usage(long)]
+    no_workspace_state: bool,
     /// Tar archive or directory to write.
     ///
     /// With `--format directory`, an existing directory is replaced only when it
@@ -149,6 +156,7 @@ pub(super) fn run(config: &Config, command: CacheCommands) -> Result<ExitCode> {
             &args.archive,
             args.group.as_deref(),
             args.format.parse()?,
+            !args.no_workspace_state,
         )
         .map(|()| ExitCode::SUCCESS),
         CacheCommands::Import(args) => {
@@ -173,6 +181,7 @@ pub(super) fn cache_export(
     archive: &Path,
     group: Option<&str>,
     form: store::ExportForm,
+    with_workspace_state: bool,
 ) -> Result<()> {
     let working_dir = std::env::current_dir()?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -186,12 +195,13 @@ pub(super) fn cache_export(
             .into_iter()
             .collect(),
     };
-    let additions = match workspace_state::capture(&store_dir, &targets) {
-        Ok(additions) => additions,
-        Err(error) => {
+    let additions = if with_workspace_state {
+        workspace_state::capture(&store_dir, &targets).unwrap_or_else(|error| {
             log::warn!("Cargo workspace state was not included in the cache export: {error}");
             store::ExportAdditions::default()
-        }
+        })
+    } else {
+        store::ExportAdditions::default()
     };
     let outcome = match group {
         Some(group) => store::export_group_as(&store_dir, group, archive, additions, form)?,
