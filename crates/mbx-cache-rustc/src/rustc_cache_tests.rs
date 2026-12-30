@@ -950,6 +950,18 @@ fn mir_encoding_flags_are_keyed() {
     assert_ne!(inline_no, inline_yes, "values must have different keys");
     assert_eq!(inline_no, digest(&["-Z", "inline-mir=no"]));
 
+    let threshold_never = digest(&["-Zcross-crate-inline-threshold=never"]);
+    assert_ne!(base, threshold_never);
+    assert_ne!(
+        threshold_never,
+        digest(&["-Zcross-crate-inline-threshold=100"]),
+        "values must have different keys"
+    );
+    assert_eq!(
+        threshold_never,
+        digest(&["-Z", "cross-crate-inline-threshold=never"])
+    );
+
     let checks_no = digest(&["-Zub-checks=no"]);
     let checks_yes = digest(&["-Zub-checks=yes"]);
     assert_ne!(base, checks_no);
@@ -977,6 +989,9 @@ fn mir_encoding_flags_are_keyed() {
     );
 
     for flag in [
+        "-Zcross-crate-inline-threshold",
+        "-Zcross-crate-inline-threshold=",
+        "-Zcross-crate-inline-threshold=maybe",
         "-Zub-checks",
         "-Zub-checks=",
         "-Zub-checks=maybe",
