@@ -69,7 +69,12 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
             values: Vec::new(),
         }
     } else {
-        Portable::detect(&mappings, identity.family, &working_dir)
+        Portable::detect(
+            &mappings,
+            identity.family,
+            &working_dir,
+            Path::new(compiler),
+        )
     };
     let arguments = portable.applied_to(arguments);
     let arguments = arguments.as_ref();
@@ -706,6 +711,36 @@ fn ordered_with_workspace_root(
     values
 }
 
+/// The directory a compiler is installed in, which holds its headers and those
+/// of its SDK. Debug information names them, and a toolchain installed below a
+/// home directory (the Android NDK, say) then differs for every user.
+///
+/// A compiler installed right in a directory that holds other roots, such as
+/// `~/bin/clang`, names none: mapping the home directory would also rewrite the
+/// paths of the checkouts in it, which debuggers read.
+fn toolchain_directories(compiler: &Path, mappings: &[PathMapping]) -> Vec<String> {
+    if !compiler.is_absolute() {
+        return Vec::new();
+    }
+    let directories: BTreeSet<PathBuf> = [
+        Some(compiler.to_path_buf()),
+        std::fs::canonicalize(compiler).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|compiler| Some(compiler.parent()?.parent()?.to_path_buf()))
+    .filter(|directory| {
+        !mappings
+            .iter()
+            .any(|mapping| mapping.root.starts_with(directory))
+    })
+    .collect();
+    directories
+        .into_iter()
+        .filter_map(|directory| directory.to_str().map(str::to_owned))
+        .collect()
+}
+
 /// The environment values whose absolute paths a compilation is made
 /// independent of, and the check that says it really was.
 ///
@@ -743,7 +778,12 @@ struct Portable {
 
 impl Portable {
     /// Normalize debug paths for the working directory and shared build outputs.
-    fn detect(mappings: &[PathMapping], family: CcCompilerFamily, working_dir: &Path) -> Self {
+    fn detect(
+        mappings: &[PathMapping],
+        family: CcCompilerFamily,
+        working_dir: &Path,
+        compiler: &Path,
+    ) -> Self {
         // Debug information records the compiler's working directory even
         // when every source argument is relative. Normalize it as well as
         // OUT_DIR so equivalent checkouts produce identical debug objects.
@@ -764,6 +804,7 @@ impl Portable {
             .map(str::to_owned)
             .into_iter()
             .chain(logical_dir)
+            .chain(toolchain_directories(compiler, mappings))
             .filter(|_| !family.is_msvc())
             .chain(
                 PORTABLE_ENVIRONMENT

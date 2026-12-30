@@ -334,7 +334,7 @@ pub(super) fn cache_stats(config: &Config, json: bool) -> Result<()> {
     let stats = store::stats(&store)?;
     let views = target::stats(&config.target.root)?;
     let incremental = crate::incremental::stats(&config.cache_dir.join("incremental"))?;
-    let generated_root = config.cache_dir.join(crate::out_dir::ROOT);
+    let generated_root = config.generated_dir.clone();
     let generated = crate::out_dir::stats(&generated_root).ok_or_else(|| {
         eyre::eyre!(
             "generated source trees under {} could not be listed",

@@ -84,6 +84,7 @@ fn lease_test_config(root: &Path, views: bool) -> Config {
         shared_incremental_any_path: false,
         compiler_warm: None,
         share_out_dir: false,
+        generated_dir: root.join("cache").join(crate::out_dir::ROOT),
         restore_hardlink: true,
         build_servers: Vec::new(),
         store_hardlink: None,

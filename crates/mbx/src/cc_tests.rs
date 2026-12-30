@@ -439,6 +439,41 @@ fn msvc_maps_the_shared_workspace_root_after_out_dir() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_toolchain_below_the_home_directory_is_mapped_and_the_home_directory_is_not() {
+    let mappings = |home: &str| [PathMapping::new(home, "home")];
+    let compiler = |home: &str| PathBuf::from(format!("{home}/sdk/ndk/28/bin/clang"));
+    let flags = |home: &str| {
+        let values = toolchain_directories(&compiler(home), &mappings(home));
+        map_flags(&Portable::from_values(
+            &mappings(home),
+            CcCompilerFamily::Clang,
+            values,
+        ))
+    };
+    assert_eq!(
+        flags("/users/first"),
+        ["-fdebug-prefix-map=/users/first/sdk/ndk/28=${home}/sdk/ndk/28"]
+    );
+    assert_eq!(
+        flags("/users/second"),
+        ["-fdebug-prefix-map=/users/second/sdk/ndk/28=${home}/sdk/ndk/28"]
+    );
+    let none: [String; 0] = [];
+    assert_eq!(
+        toolchain_directories(
+            Path::new("/users/first/bin/clang"),
+            &mappings("/users/first")
+        ),
+        none
+    );
+    assert_eq!(
+        toolchain_directories(Path::new("clang"), &mappings("/users/first")),
+        none
+    );
+}
+
 /// GCC and Clang apply the last matching map, so the root goes first.
 #[test]
 fn gcc_and_clang_map_the_shared_workspace_root_before_more_specific_directories() {

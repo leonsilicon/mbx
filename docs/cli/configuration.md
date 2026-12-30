@@ -331,6 +331,17 @@ Free space a build leaves on the cache disk when it stores results, or `"none"`.
 
 A result whose copy into the store would leave less free space than this is not stored; the build goes on and warns once. On a filesystem that clones (APFS, Btrfs), a clone counts as a copy. The exception is a compiler output that `store_hardlink` lets the store link or clone: it shares its bytes with the target directory, takes no space of its own, and is still stored. Unlike `gc.min_free_size`, this collects nothing: it only stops the cache from taking the last of a disk a build still needs. It covers what a build stores and not all it downloads: objects a remote cache sends together in one pack are kept whatever space is left.
 
+### `generated_dir`
+
+- **Type:** `option<path>`
+- **Optional:** true
+- **Default:** `<cache_dir>/out-dirs/v1`
+- **Set with:** `MBX_GENERATED_DIR`
+
+Directory for the shared `OUT_DIR` copies that `share_out_dir` makes.
+
+Crates can record the path of generated sources, so machines that exchange a cache reuse each other's results for them only if this is the same absolute path on all of them. A relative path resolves under `cache_dir`.
+
 ### `http.download_timeout`
 
 - **Type:** `duration`

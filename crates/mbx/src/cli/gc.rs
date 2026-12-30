@@ -637,7 +637,7 @@ fn collect_generated_first(
 ) -> crate::out_dir::PruneOutcome {
     let budget = share.map(|share| {
         let cap = share / 10;
-        crate::out_dir::stats(&config.cache_dir.join(crate::out_dir::ROOT))
+        crate::out_dir::stats(&config.generated_dir)
             .map_or(cap, |stats| stats.remaining_bytes.min(cap))
     });
     collect_generated(config, budget, max_age, dry_run, accounting_complete)
@@ -656,12 +656,7 @@ fn collect_generated(
     dry_run: bool,
     accounting_complete: &mut bool,
 ) -> crate::out_dir::PruneOutcome {
-    match crate::out_dir::collect(
-        &config.cache_dir.join(crate::out_dir::ROOT),
-        max_bytes,
-        max_age,
-        dry_run,
-    ) {
+    match crate::out_dir::collect(&config.generated_dir, max_bytes, max_age, dry_run) {
         Ok(outcome) => outcome,
         Err(error) => {
             log::warn!("generated source trees were not collected: {error}");
@@ -670,7 +665,7 @@ fn collect_generated(
             // root that cannot be listed cannot be measured either, and the
             // sweep goes on without the number rather than not at all, since
             // one unreadable directory must not stop every other collection.
-            match crate::out_dir::stats(&config.cache_dir.join(crate::out_dir::ROOT)) {
+            match crate::out_dir::stats(&config.generated_dir) {
                 Some(outcome) => outcome,
                 None => {
                     *accounting_complete = false;
@@ -1033,8 +1028,7 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         let incremental_bytes = crate::incremental::stats(&config.cache_dir.join("incremental"))
             .ok()?
             .bytes;
-        let generated_bytes =
-            crate::out_dir::stats(&config.cache_dir.join(crate::out_dir::ROOT))?.remaining_bytes;
+        let generated_bytes = crate::out_dir::stats(&config.generated_dir)?.remaining_bytes;
         Some(
             target_bytes
                 .saturating_add(incremental_bytes)
@@ -1761,7 +1755,7 @@ fn collect_low_disk_generated(
     shortfall: u64,
     collection: &mut LowDiskCollection,
 ) -> bool {
-    let root = config.cache_dir.join(crate::out_dir::ROOT);
+    let root = config.generated_dir.clone();
     let Some(usage) = crate::out_dir::stats(&root).map(|stats| stats.remaining_bytes) else {
         log::warn!("generated source trees could not be measured during low-disk collection");
         return false;
@@ -2018,8 +2012,7 @@ fn current_non_store_bytes(config: &Config) -> Option<u64> {
     let incremental = crate::incremental::stats(&config.cache_dir.join("incremental"))
         .ok()?
         .bytes;
-    let generated =
-        crate::out_dir::stats(&config.cache_dir.join(crate::out_dir::ROOT))?.remaining_bytes;
+    let generated = crate::out_dir::stats(&config.generated_dir)?.remaining_bytes;
     Some(target.saturating_add(incremental).saturating_add(generated))
 }
 
@@ -2328,8 +2321,7 @@ fn incremental_limit(
     let usage = crate::incremental::stats(&config.cache_dir.join("incremental"))
         .map_or(0, |stats| stats.bytes)
         .saturating_add(
-            crate::out_dir::stats(&config.cache_dir.join(crate::out_dir::ROOT))
-                .map_or(0, |stats| stats.remaining_bytes),
+            crate::out_dir::stats(&config.generated_dir).map_or(0, |stats| stats.remaining_bytes),
         );
     let limit = relieve(budget, usage, disk.shortfall());
     low.get_or_insert(disk);

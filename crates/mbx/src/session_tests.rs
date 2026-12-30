@@ -282,6 +282,7 @@ fn test_config(cache_dir: &Path) -> Config {
         shared_incremental_any_path: false,
         compiler_warm: None,
         share_out_dir: false,
+        generated_dir: cache_dir.join(crate::out_dir::ROOT),
         restore_hardlink: true,
         build_servers: Vec::new(),
         store_hardlink: None,

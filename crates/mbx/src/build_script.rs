@@ -50,7 +50,9 @@ pub(crate) const ACTION_SCHEMA_VERSION: u8 = 6;
 /// otherwise store its unchecked result under the same action key, over one
 /// that was checked. This is not the schema version, which a cache server
 /// refuses when it is newer than the one it knows.
-const PORTABILITY_VERSION: u8 = 3;
+///
+/// 4 also searches for the home directory, which keys then name by placeholder.
+const PORTABILITY_VERSION: u8 = 4;
 
 #[derive(Debug, Serialize)]
 struct Invocation<'a> {
@@ -2314,12 +2316,13 @@ fn modified_since(
 
 /// The roots whose paths an output may embed, named by the variables that
 /// hold them. Each has its own placeholder in the cached directives.
-const EMBEDDABLE_ROOTS: [&str; 5] = [
+const EMBEDDABLE_ROOTS: [&str; 6] = [
     "OUT_DIR",
     "CARGO_MANIFEST_DIR",
     session::WORKSPACE_ROOT_ENV,
     session::TARGET_DIR_ENV,
     "CARGO_HOME",
+    "HOME",
 ];
 
 /// A Windows verbatim path as most programs write it: `\\?\C:\work` as
@@ -3073,6 +3076,12 @@ fn build_script_mappings_with_env(
         ));
         mappings.push(PathMapping::new(cargo_home, "cargo_home"));
     }
+    // Compilers and SDKs are often installed below the home directory, and a
+    // script that watches `CC` would otherwise run again for every user. Text
+    // is matched against the longest root first, so the roots above still win.
+    if let Some(home) = environment("HOME").filter(|home| home.is_absolute()) {
+        mappings.push(PathMapping::new(home, "home"));
+    }
     if cfg!(windows) {
         let short = short_name_mappings(&mappings, crate::util::short_spelling);
         mappings.extend(short);
@@ -3119,6 +3128,10 @@ fn environment_digest(value: &str, mappings: &[PathMapping]) -> String {
 /// Cargo-provided values that are implicit inputs to the build-script unit.
 /// Cargo reruns the script when these change even though scripts do not emit
 /// `rerun-if-env-changed` for them, so the execution key must do the same.
+///
+/// `NUM_JOBS` is left out: it says how many jobs may run at once, which differs
+/// between machines and is not meant to change what a script writes. A script
+/// that declares it still has it in its key, among the declared variables.
 fn cargo_environment(mappings: &[PathMapping]) -> BTreeMap<String, Option<String>> {
     const FIXED: &[&str] = &[
         "CARGO_ENCODED_RUSTFLAGS",
@@ -3127,7 +3140,6 @@ fn cargo_environment(mappings: &[PathMapping]) -> BTreeMap<String, Option<String
         "CARGO_MANIFEST_PATH",
         "DEBUG",
         "HOST",
-        "NUM_JOBS",
         "OPT_LEVEL",
         "PROFILE",
         "TARGET",
@@ -4158,6 +4170,43 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_tool_below_the_home_directory_is_the_same_for_every_user() {
+        let mappings = |home: &str| {
+            build_script_mappings_with_env(|name| (name == "HOME").then(|| PathBuf::from(home)))
+        };
+        let digest =
+            |home: &str, path: &str| environment_digest(&format!("{home}/{path}"), &mappings(home));
+        assert_eq!(
+            digest("/users/first", "sdk/ndk/28/bin/clang"),
+            digest("/users/second", "sdk/ndk/28/bin/clang"),
+        );
+        assert_ne!(
+            digest("/users/first", "sdk/ndk/28/bin/clang"),
+            digest("/users/first", "sdk/ndk/29/bin/clang"),
+        );
+        // What a script prints comes back with the receiver's home, and Cargo's
+        // own directory below it keeps the more specific placeholder.
+        let printed =
+            b"cargo:rustc-link-search=/users/first/sdk/lib\n/users/first/.cargo/registry/x\n";
+        let stored = normalize_output_text_with_aliases(printed, &mappings("/users/first"));
+        assert_eq!(
+            String::from_utf8(stored.clone()).unwrap(),
+            "cargo:rustc-link-search=${home}/sdk/lib\n${cargo_registry}/x\n"
+        );
+        assert_eq!(
+            String::from_utf8(denormalize_output_text(&stored, &mappings("/users/second")))
+                .unwrap(),
+            "cargo:rustc-link-search=/users/second/sdk/lib\n/users/second/.cargo/registry/x\n"
+        );
+    }
+
+    #[test]
+    fn the_job_count_is_not_in_the_key_of_a_script() {
+        assert!(!cargo_environment(&[]).contains_key("NUM_JOBS"));
+        assert!(cargo_environment(&[]).contains_key("OPT_LEVEL"));
+    }
+
+    #[test]
     fn embedded_root_needles_include_the_resolved_spelling() {
         let directory = tempfile::tempdir().unwrap();
         let managed = std::fs::canonicalize(directory.path())
@@ -4396,7 +4445,7 @@ mod tests {
         // The verdict and the roots must agree, and only known roots count.
         assert!(decode_prediction(&payload(false, "")).is_err());
         assert!(decode_prediction(&payload(true, r#""embedded_roots":["CARGO_HOME"],"#)).is_err());
-        assert!(decode_prediction(&payload(false, r#""embedded_roots":["HOME"],"#)).is_err());
+        assert!(decode_prediction(&payload(false, r#""embedded_roots":["PWD"],"#)).is_err());
         // Earlier versions never named roots.
         assert!(
             decode_prediction(

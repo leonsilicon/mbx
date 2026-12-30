@@ -357,6 +357,13 @@ pub(crate) struct RawConfig {
     /// variable wins.
     #[usage(env = "MBX_SHARE_OUT_DIR", default = true)]
     share_out_dir: bool,
+    /// Directory for the shared `OUT_DIR` copies that `share_out_dir` makes.
+    ///
+    /// Crates can record the path of generated sources, so machines that exchange
+    /// a cache reuse each other's results for them only if this is the same
+    /// absolute path on all of them. A relative path resolves under `cache_dir`.
+    #[usage(env = "MBX_GENERATED_DIR", default_note = "`<cache_dir>/out-dirs/v1`")]
+    generated_dir: Option<PathBuf>,
     /// Remap the workspace root so compilations do not record their checkout.
     ///
     /// A crate rebuilt in a second checkout then comes out byte-identical, so
@@ -1125,6 +1132,8 @@ pub struct Config {
     /// Disabling this preserves Cargo's original `OUT_DIR` and literal paths,
     /// so Rust compilations that read `OUT_DIR` remain checkout-specific.
     pub share_out_dir: bool,
+    /// Where those copies are kept.
+    pub generated_dir: PathBuf,
     /// Restore cached outputs by hard link where the filesystem cannot clone
     /// them.
     ///
@@ -1241,6 +1250,7 @@ impl Config {
             shared_incremental_any_path: false,
             compiler_warm: None,
             share_out_dir: false,
+            generated_dir: cache_dir.join(crate::out_dir::ROOT),
             restore_hardlink: true,
             build_servers: Vec::new(),
             store_hardlink: None,
@@ -1863,6 +1873,11 @@ impl Config {
             }
             None => cache_dir.join("shims"),
         };
+        let generated_dir = cache_dir.join(
+            raw.generated_dir
+                .as_deref()
+                .unwrap_or(Path::new(crate::out_dir::ROOT)),
+        );
         let target_root = match raw.target.root {
             Some(root) if root.is_absolute() => root,
             Some(root) => cache_dir.join(root),
@@ -2101,6 +2116,7 @@ impl Config {
             shared_incremental_any_path: raw.shared_incremental_any_path,
             compiler_warm: raw.compiler_warm,
             share_out_dir: raw.share_out_dir,
+            generated_dir,
             restore_hardlink: raw.restore_hardlink,
             build_servers: raw
                 .build_servers
@@ -3198,6 +3214,7 @@ mod tests {
         assert!(config.build_script_execution);
         assert!(config.store_dir().ends_with("actions"));
         assert_eq!(config.shims_dir, config.cache_dir.join("shims"));
+        assert_eq!(config.generated_dir, config.cache_dir.join("out-dirs/v1"));
         assert!(config.gc.auto, "collection runs until it is turned off");
         assert_eq!(config.gc.max_bytes, 20 * GIB, "5% of a 400GiB disk");
         assert_eq!(config.gc.interval, DEFAULT_GC_INTERVAL);

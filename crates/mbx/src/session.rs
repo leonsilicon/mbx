@@ -513,7 +513,7 @@ impl CacheSession {
             gc_env: session_gc_environment(config, sweep_triggers),
             store,
             incremental_root: config.cache_dir.join("incremental"),
-            out_dir_root: config.cache_dir.join(crate::out_dir::ROOT),
+            out_dir_root: config.generated_dir.clone(),
             incremental_leases: Mutex::new(Vec::new()),
             started: Instant::now(),
             shutdown: Mutex::new(Some(shutdown_tx)),
