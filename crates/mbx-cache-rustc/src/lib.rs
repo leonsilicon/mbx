@@ -2238,6 +2238,19 @@ impl<'a> Parser<'a> {
                     Some(_) => Err(BypassReason::UnknownFlag(format!("-Z{option}"))),
                 };
             }
+            // Leaves the code of most functions to the crates that use them,
+            // so it changes the metadata and the code. A plain switch for
+            // rustc; the exact spelling stays in the key.
+            if name == "hint-mostly-unused" {
+                return match value {
+                    None | Some("y" | "yes" | "on" | "true" | "n" | "no" | "off" | "false") => {
+                        self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                        Ok(())
+                    }
+                    Some("") => Err(BypassReason::MissingValue(format!("-Z{name}"))),
+                    Some(_) => Err(BypassReason::UnknownFlag(format!("-Z{option}"))),
+                };
+            }
             // Decides which function bodies rustc offers to other crates on
             // its own, so it changes the rmeta and the code. The threshold is
             // a number of MIR statements. The exact spelling stays in the key.
@@ -2973,6 +2986,7 @@ impl Parser<'_> {
                 && !(name == "link-arg"
                     && (elf_keyword_is_modeled(link_output, value)
                         || linker_thread_count_is_modeled(link_output, value)
+                        || no_deduplicate_is_modeled(link_output, value)
                         || driver_prefix_is_modeled(link_output, value)))
                 && !msvc_options_are_modeled(
                     link_output,
@@ -3268,6 +3282,23 @@ fn linker_thread_count_is_modeled(link_output: LinkOutput, value: &str) -> bool 
         && value
             .strip_prefix("-Wl,--threads=")
             .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether this is `-no_deduplicate` on a native macOS link, passed through
+/// the driver with `-Wl,` or straight to a linker.
+///
+/// The option makes ld64 and LLD keep functions with identical code instead of
+/// folding them. It takes no value and names no file. It changes the output, so
+/// it stays in the key as text.
+fn no_deduplicate_is_modeled(link_output: LinkOutput, value: &str) -> bool {
+    cfg!(target_os = "macos")
+        && matches!(
+            link_output,
+            LinkOutput::NativeExecutable
+                | LinkOutput::NativeProcMacro
+                | LinkOutput::NativeSharedLibrary
+        )
+        && matches!(value, "-Wl,-no_deduplicate" | "-no_deduplicate")
 }
 
 /// The GCC and Clang option naming a directory to search before their own.

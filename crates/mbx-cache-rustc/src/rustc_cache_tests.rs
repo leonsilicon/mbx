@@ -962,6 +962,15 @@ fn mir_encoding_flags_are_keyed() {
         digest(&["-Z", "cross-crate-inline-threshold=never"])
     );
 
+    let mostly_unused = digest(&["-Zhint-mostly-unused"]);
+    assert_ne!(base, mostly_unused);
+    assert_eq!(mostly_unused, digest(&["-Z", "hint-mostly-unused"]));
+    assert_ne!(
+        mostly_unused,
+        digest(&["-Zhint-mostly-unused=no"]),
+        "values must have different keys"
+    );
+
     let checks_no = digest(&["-Zub-checks=no"]);
     let checks_yes = digest(&["-Zub-checks=yes"]);
     assert_ne!(base, checks_no);
@@ -992,6 +1001,9 @@ fn mir_encoding_flags_are_keyed() {
         "-Zcross-crate-inline-threshold",
         "-Zcross-crate-inline-threshold=",
         "-Zcross-crate-inline-threshold=maybe",
+        "-Zcross-crate-inline-threshold=-1",
+        "-Zhint-mostly-unused=",
+        "-Zhint-mostly-unused=maybe",
         "-Zub-checks",
         "-Zub-checks=",
         "-Zub-checks=maybe",
@@ -4085,6 +4097,70 @@ fn a_linker_thread_count_is_keyed_on_a_native_linux_link() {
         assert!(
             matches!(
                 link("--crate-type=bin", flag),
+                Err(BypassReason::UnmodeledLinkArgument(_))
+            ),
+            "{flag} should bypass"
+        );
+    }
+}
+
+/// `-no_deduplicate` spares ld64 its search for identical functions. It names
+/// no file, so a native macOS link that has it is cached, under a key of its own.
+#[test]
+fn no_deduplicate_is_keyed_on_a_native_macos_link() {
+    let link = |crate_type: &str, flags: &[&str]| {
+        let mut values = vec![
+            "--crate-name=widget",
+            crate_type,
+            "--emit=dep-info,link",
+            "--out-dir=target/debug/deps",
+        ];
+        values.extend_from_slice(flags);
+        values.push("src/lib.rs");
+        RustcInvocation::parse_with(&args(&values), native_links())
+    };
+    let action = |parsed: Result<RustcInvocation, BypassReason>| {
+        parsed
+            .unwrap()
+            .action_linked_by(context(&[("src/lib.rs", "source")]), Some(test_linker()))
+            .unwrap()
+    };
+    for flag in [
+        "-Clink-arg=-Wl,-no_deduplicate",
+        "-Clink-arg=-no_deduplicate",
+    ] {
+        let option = flag.strip_prefix("-C").unwrap();
+        for crate_type in ["--crate-type=bin", "--crate-type=proc-macro", "--test"] {
+            let parsed = link(crate_type, &[flag]);
+            if !cfg!(target_os = "macos") {
+                assert_eq!(
+                    parsed,
+                    Err(BypassReason::UnmodeledLinkArgument(option.into())),
+                    "{crate_type}"
+                );
+                continue;
+            }
+            let RustcAction { bytes, digest, .. } = action(parsed);
+            let json = String::from_utf8(bytes).unwrap();
+            assert!(
+                json.contains(&format!(r#""--codegen={option}""#)),
+                "the option must enter the key as written: {json}"
+            );
+            assert_ne!(digest, action(link(crate_type, &[])).digest, "{crate_type}");
+        }
+        // Nothing links here, so the option is inert on every host.
+        assert!(link("--crate-type=rlib", &[flag]).is_ok());
+    }
+
+    for flag in [
+        "-Clink-arg=-Wl,-no_deduplicate,-order_file,order.txt",
+        "-Clink-arg=-Wl,-no_deduplicated",
+        "-Clink-arg=-Wl,-deduplicate",
+        "-Clink-args=-Wl,-no_deduplicate -Wl,-order_file,order.txt",
+    ] {
+        assert!(
+            matches!(
+                link("--crate-type=bin", &[flag]),
                 Err(BypassReason::UnmodeledLinkArgument(_))
             ),
             "{flag} should bypass"
