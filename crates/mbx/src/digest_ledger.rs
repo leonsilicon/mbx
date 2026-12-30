@@ -254,11 +254,11 @@ fn save_sweeping_above_for_boot(
             .map(|((scope, _), record)| (scope, record))
             .collect()
     };
-    let sweep = merged.len() > sweep_above;
-    let mut entries = merged
-        .into_iter()
-        .filter(|(_, record)| !sweep || record.file.path.is_file())
-        .collect::<Vec<_>>();
+    let mut entries = if merged.len() > sweep_above {
+        with_existing_files(merged)
+    } else {
+        merged
+    };
     if entries.len() > MAX_PERSISTED_ENTRIES {
         // Nothing here says which entries matter more, so the newest write is
         // simply the one that has to fit: keep what sorts last, which for
@@ -275,6 +275,40 @@ fn save_sweeping_above_for_boot(
     crate::util::write_advisory(&path, &bytes)
         .wrap_err_with(|| format!("failed to write the file-digest ledger {}", path.display()))?;
     Ok(count)
+}
+
+/// The entries whose file still exists.
+///
+/// A store whose live entries alone are above [`SWEEP_ABOVE_ENTRIES`] is swept
+/// at the end of every build, and one stat after the other took a second for
+/// 150,000 of them.
+fn with_existing_files(
+    mut entries: Vec<(FileDigestScope, RecordedFileDigest)>,
+) -> Vec<(FileDigestScope, RecordedFileDigest)> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8);
+    let share = entries.len().div_ceil(workers).max(1);
+    let exists: Vec<bool> = std::thread::scope(|scope| {
+        let shares: Vec<_> = entries
+            .chunks(share)
+            .map(|entries| {
+                scope.spawn(|| {
+                    entries
+                        .iter()
+                        .map(|(_, record)| record.file.path.is_file())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        shares
+            .into_iter()
+            .flat_map(|share| share.join().expect("a ledger sweep panicked"))
+            .collect()
+    });
+    let mut exists = exists.into_iter();
+    entries.retain(|_| exists.next().unwrap_or(true));
+    entries
 }
 
 fn read_entries_for_boot(

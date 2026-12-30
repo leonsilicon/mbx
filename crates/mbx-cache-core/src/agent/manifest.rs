@@ -502,11 +502,11 @@ pub(super) fn retirement_order(
     let mut ranked = predictions
         .into_iter()
         .map(|prediction| {
-            let bytes = serialized_prediction_bytes(&prediction)? as u128;
+            let bytes = serialized_prediction_bytes(&prediction) as u128;
             let duration = recorded_compiler_duration(&prediction).map(u128::from);
-            Ok((duration, bytes, prediction))
+            (duration, bytes, prediction)
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Vec<_>>();
     ranked.sort_by(
         |(left_ns, left_bytes, left), (right_ns, right_bytes, right)| {
             let value = match (left_ns, right_ns) {
@@ -527,8 +527,34 @@ pub(super) fn retirement_order(
 }
 
 /// What one prediction adds to a serialized manifest, separator included.
-fn serialized_prediction_bytes(prediction: &ActionPrediction) -> Result<usize> {
-    Ok(canonical_json(prediction)?.len() + 1)
+///
+/// Counted rather than serialized: every commit asks for all predictions of the
+/// manifest, which can be tens of megabytes.
+fn serialized_prediction_bytes(prediction: &ActionPrediction) -> usize {
+    /// The bytes that canonical JSON writes for a string, quotes included.
+    fn string(text: &str) -> usize {
+        2 + text
+            .bytes()
+            .map(|byte| match byte {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+                0..0x20 => 6,
+                _ => 1,
+            })
+            .sum::<usize>()
+    }
+    fn digest(digest: &CacheDigest) -> usize {
+        let size = digest.size.checked_ilog10().unwrap_or(0) as usize + 1;
+        r#"{"algorithm":,"hash":,"size":}"#.len()
+            + string(&digest.algorithm)
+            + string(&digest.hash)
+            + size
+    }
+    r#"{"action":,"adapter":,"invocation":,"payload":}"#.len()
+        + digest(&prediction.action)
+        + string(&prediction.adapter)
+        + digest(&prediction.invocation)
+        + string(&prediction.payload)
+        + 1
 }
 
 /// Whether a manifest holding `predictions` is close enough to
@@ -550,10 +576,7 @@ pub(super) fn near_task_manifest_byte_budget<'a>(
     if upper_bound < threshold {
         return false;
     }
-    TASK_MANIFEST_OVERHEAD_BYTES
-        + predictions
-            .map(|prediction| serialized_prediction_bytes(prediction).unwrap_or(0))
-            .sum::<usize>()
+    TASK_MANIFEST_OVERHEAD_BYTES + predictions.map(serialized_prediction_bytes).sum::<usize>()
         >= threshold
 }
 
@@ -599,10 +622,7 @@ pub fn update_task_predictions_in_order(
     // The count bound alone does not bound the serialized size, because a
     // payload is adapter-defined, so retire the oldest unprotected entries until
     // the manifest fits its byte budget.
-    let sizes = kept
-        .iter()
-        .map(serialized_prediction_bytes)
-        .collect::<Result<Vec<_>>>()?;
+    let sizes: Vec<_> = kept.iter().map(serialized_prediction_bytes).collect();
     let mut total: usize = TASK_MANIFEST_OVERHEAD_BYTES + sizes.iter().sum::<usize>();
     if total > MAX_TASK_MANIFEST_BYTES {
         let mut retained = Vec::with_capacity(kept.len());
@@ -745,6 +765,27 @@ mod tests {
                 sample_prediction("2", "cc-path-binding-v4", r#"{"headers":["a.h","b.h"]}"#),
                 sample_prediction("3", "build-script", r#"{"out_dir":"target/build"}"#),
             ],
+        }
+    }
+
+    #[test]
+    fn the_counted_size_of_a_prediction_is_its_serialized_size() {
+        let payloads = [
+            "",
+            r#"{"args":["\"quoted\"","C:\\path"]}"#,
+            "line\nreturn\rtab\tback\u{8}feed\u{c}bell\u{7}escape\u{1b}",
+            "delete \u{7f}, separator \u{2028}, h\u{e9}, \u{1f980}, / and <&>",
+        ];
+        for payload in payloads {
+            for size in [0, 9, 10, 99, 1_000, 9_007_199_254_740_991] {
+                let mut prediction = sample_prediction("size", "cc-path-binding-v4", payload);
+                prediction.action.size = size;
+                assert_eq!(
+                    serialized_prediction_bytes(&prediction),
+                    canonical_json(&prediction).unwrap().len() + 1,
+                    "{payload:?} {size}"
+                );
+            }
         }
     }
 

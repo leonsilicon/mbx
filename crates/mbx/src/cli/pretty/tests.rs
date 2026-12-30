@@ -713,6 +713,28 @@ fn mascot_lid_descends_a_pixel_per_frame_through_jumps_in_progress() {
     }
 }
 
+#[test]
+fn reads_that_wait_are_handled_in_one_turn() {
+    let (send, receive) = mpsc::sync_channel(8);
+    for read in ["two", "three"] {
+        send.send(Ok(read.into())).unwrap();
+    }
+    assert_eq!(
+        with_waiting_reads(b"one".to_vec(), &receive).unwrap(),
+        b"onetwothree"
+    );
+    // A turn ends once it has enough, and the rest stays for the next one.
+    send.send(Ok(vec![b'a'; OUTPUT_PER_TURN])).unwrap();
+    send.send(Ok(b"next".to_vec())).unwrap();
+    let turn = with_waiting_reads(b"one".to_vec(), &receive).unwrap();
+    assert_eq!(turn.len(), OUTPUT_PER_TURN + 3);
+    assert_eq!(receive.try_recv().unwrap().unwrap(), b"next");
+    send.send(Err(io::Error::other("gone"))).unwrap();
+    assert!(with_waiting_reads(Vec::new(), &receive).is_err());
+    drop(send);
+    assert!(with_waiting_reads(b"last".to_vec(), &receive).is_ok());
+}
+
 const ERASE: &str = "\r\x1b[2A\x1b[J";
 
 fn drawn_frame() -> Frame {

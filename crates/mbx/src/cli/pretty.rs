@@ -166,7 +166,7 @@ fn run_inner(
         .map_err(|e| eyre::eyre!(e))?;
     *started = true;
     drop(pair.slave);
-    let (send, receive) = mpsc::sync_channel(32);
+    let (send, receive) = mpsc::sync_channel(READS_AHEAD);
     std::thread::spawn(move || {
         let mut bytes = [0; 8192];
         loop {
@@ -206,6 +206,7 @@ fn run_inner(
             match receive.recv_timeout(Duration::from_millis(20)) {
                 Ok(Ok(bytes)) => {
                     last_output = Instant::now();
+                    let bytes = with_waiting_reads(bytes, &receive)?;
                     let bytes = if cfg!(windows) {
                         cursor_query.answer(bytes, &mut input)?
                     } else {
@@ -436,6 +437,32 @@ fn key_bytes(key: event::KeyEvent) -> Vec<u8> {
         bytes.insert(0, 27);
     }
     bytes
+}
+
+/// How many reads of Cargo's output may wait for the display.
+///
+/// Cargo names every unit in its JSON messages, fresh ones too, which is several
+/// megabytes for a large workspace, and it does nothing else while its terminal
+/// is full. A read of a macOS terminal returns about 1 KiB, so a short queue
+/// makes Cargo wait whenever a frame is being drawn.
+const READS_AHEAD: usize = 4096;
+/// How much output is handled before the display gets its turn again.
+const OUTPUT_PER_TURN: usize = 256 * 1024;
+
+/// Appends the reads that are already waiting to `bytes`, so that what each
+/// turn of the display costs is not paid for every read.
+fn with_waiting_reads(
+    mut bytes: Vec<u8>,
+    receive: &mpsc::Receiver<io::Result<Vec<u8>>>,
+) -> io::Result<Vec<u8>> {
+    while bytes.len() < OUTPUT_PER_TURN {
+        match receive.try_recv() {
+            Ok(read) => bytes.extend(read?),
+            // The next turn finds out whether more is coming.
+            Err(_) => break,
+        }
+    }
+    Ok(bytes)
 }
 
 /// Answers the cursor position request ConPTY sends at startup.
