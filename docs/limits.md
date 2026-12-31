@@ -845,13 +845,15 @@ generated files as `${out_dir}/generated.rs`:
 - **Generated output differs.** A build script that embeds a checkout path in
   its output produces a different tree and cache key for each checkout.
 - **The source scan misses the reference.** mbx scans Rust files beneath the
-  compiler's input file directory. References found only in external sources,
+  compiler's input file directory, and beneath the directories of modules that
+  this file names with `#[path = "…"]`. References found only in other sources,
   skipped directories, or beyond the scan limit may leave rustc using Cargo's
   original `OUT_DIR`.
 - **The output cannot be copied.** Trees containing symlinks or unsupported
   entries are left in place. Copy errors also fall back to Cargo's `OUT_DIR`.
 - **Cache locations differ.** Reuse across machines requires the same absolute
-  cache directory path, as well as matching output and other compilation inputs.
+  path for the copies, as well as matching output and other compilation inputs.
+  Set [`generated_dir`](/configuration) to one that all of them have.
 
 ### Compatibility and cleanup
 

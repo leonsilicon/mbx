@@ -266,10 +266,13 @@ fn only_variables_that_name_generated_sources_follow_the_copy() {
     .map(|(name, value)| (name.into(), value.into_os_string()));
 
     let stable = Path::new("/stable");
-    let repointed = variables_mentioned(&sources, variables_into(&out, environment.into_iter()))
-        .iter()
-        .map(|variable| (variable.name.clone(), variable.below(stable)))
-        .collect::<Vec<_>>();
+    let repointed = variables_mentioned(
+        std::slice::from_ref(&sources),
+        variables_into(&out, environment.into_iter()),
+    )
+    .iter()
+    .map(|variable| (variable.name.clone(), variable.below(stable)))
+    .collect::<Vec<_>>();
 
     assert_eq!(
         repointed,
@@ -366,6 +369,33 @@ fn a_tree_with_a_symlink_is_left_alone() {
 
     assert_eq!(stabilize(&out, &root).unwrap(), None);
     assert!(!root.exists(), "nothing was copied");
+}
+
+#[test]
+fn the_scan_follows_the_modules_a_root_takes_from_elsewhere() {
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    write_tree(
+        &base,
+        &[
+            (
+                "crates/one/lib.rs",
+                b"#[path = \"../../sources/one/root.rs\"]\npub mod one;\n\
+                  #[path=\"gone.rs\"]\nmod gone;\n#[path = concat!(\"x\")]\nmod odd;\n",
+            ),
+            ("sources/one/root.rs", b"mod bindings;\n"),
+            ("sources/one/bindings.rs", b"env!(\"OUT_DIR\")"),
+            ("sources/two/root.rs", b"env!(\"OUT_DIR\")"),
+        ],
+    );
+    let root = base.join("crates/one/lib.rs");
+    assert!(!sources_mention_out_dir(root.parent().unwrap()));
+    let found = module_directories(&root);
+    assert_eq!(
+        found.iter().collect::<Vec<_>>(),
+        [&base.join("sources/one")]
+    );
+    assert!(found.iter().all(|folder| sources_mention_out_dir(folder)));
 }
 
 #[test]

@@ -118,8 +118,14 @@ pub(crate) fn stabilize_for(source: &Path) -> Option<PathBuf> {
         return None;
     }
     let sources = source.parent()?;
-    let variables = variables_mentioned(sources, variables_into(&real, std::env::vars_os()));
-    if variables.is_empty() && !sources_mention_out_dir(sources) {
+    let mut directories = vec![sources.to_path_buf()];
+    directories.extend(module_directories(source));
+    let variables = variables_mentioned(&directories, variables_into(&real, std::env::vars_os()));
+    if variables.is_empty()
+        && !directories
+            .iter()
+            .any(|directory| sources_mention_out_dir(directory))
+    {
         return None;
     }
     match stabilize(&real, &root) {
@@ -206,13 +212,36 @@ fn is_rust_source(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "rs")
 }
 
-/// Those of `variables` that a Rust source below `directory` mentions.
-fn variables_mentioned(directory: &Path, variables: Vec<Variable>) -> Vec<Variable> {
+/// The directories of the modules that the crate root takes from elsewhere with
+/// `#[path = "…"]`, as a generated root does whose sources stay where they are.
+///
+/// Only the root is read, and only plain string literals: a path that is
+/// missed leaves the key checkout-specific, as any mention the scan misses.
+fn module_directories(root: &Path) -> std::collections::BTreeSet<PathBuf> {
+    let (Some(folder), Ok(source)) = (root.parent(), std::fs::read_to_string(root)) else {
+        return Default::default();
+    };
+    source
+        .split("#[path")
+        .skip(1)
+        .filter_map(|rest| {
+            let literal = rest.trim_start().strip_prefix('=')?.trim_start();
+            let (path, _) = literal.strip_prefix('"')?.split_once('"')?;
+            let module = std::fs::canonicalize(folder.join(path)).ok()?;
+            module.parent().map(Path::to_path_buf)
+        })
+        .collect()
+}
+
+/// Those of `variables` that a Rust source below `directories` mentions.
+fn variables_mentioned(directories: &[PathBuf], variables: Vec<Variable>) -> Vec<Variable> {
     variables
         .into_iter()
         .filter(|variable| {
-            any_rust_source(directory, false, |contents| {
-                memchr::memmem::find(contents, variable.name.as_encoded_bytes()).is_some()
+            directories.iter().any(|directory| {
+                any_rust_source(directory, false, |contents| {
+                    memchr::memmem::find(contents, variable.name.as_encoded_bytes()).is_some()
+                })
             })
         })
         .collect()
