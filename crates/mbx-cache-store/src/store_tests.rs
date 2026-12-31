@@ -658,6 +658,7 @@ fn exports_and_imports_named_attachment_objects() {
     let additions = ExportAdditions {
         attachments: BTreeMap::from([("cargo-state-v1".into(), attachment.clone())]),
         objects: BTreeSet::from([attachment.clone()]),
+        ..Default::default()
     };
     let archive = source.path().join("build.tar");
 
@@ -5234,4 +5235,85 @@ fn a_recorded_action_without_a_result_does_not_stop_an_export() {
     let received = LocalActionCache::new(destination.path());
     assert!(received.find(&stored).unwrap().is_some());
     assert!(received.find(&lost).unwrap().is_none());
+}
+
+#[test]
+fn an_export_can_leave_out_the_incremental_state_of_results() {
+    let source = tempfile::tempdir().unwrap();
+    let workspace = source.path().join("checkout");
+    let output = store_object(source.path(), b"compiled artifact");
+    let packed = store_object(source.path(), b"packed incremental state");
+    let record = store_object(
+        source.path(),
+        &serde_json::to_vec(&serde_json::json!({ "packed_state": packed })).unwrap(),
+    );
+    let file = |name: &str, digest: &CacheDigest| CacheFileNode {
+        digest: digest.clone(),
+        executable: false,
+        mode: 0o644,
+        name: name.into(),
+    };
+    let state = CacheDirectory {
+        directories: Vec::new(),
+        files: vec![file(mbx_cache_core::INCREMENTAL_STATE_RECORD, &record)],
+        symlinks: Vec::new(),
+        version: 1,
+    };
+    let state = store_object(source.path(), &serde_json::to_vec(&state).unwrap());
+    let root = CacheDirectory {
+        directories: vec![mbx_cache_core::CacheDirectoryNode {
+            digest: state,
+            mode: 0o755,
+            name: mbx_cache_core::INCREMENTAL_STATE_DIRECTORY.into(),
+        }],
+        files: vec![file("libleaf.rlib", &output)],
+        symlinks: Vec::new(),
+        version: 1,
+    };
+    let output_root = store_object(source.path(), &serde_json::to_vec(&root).unwrap());
+    let action = store_object(source.path(), b"action with state");
+    LocalActionCache::new(source.path())
+        .store(&RemoteActionResult {
+            version: 1,
+            action: action.clone(),
+            metadata: None,
+            output_root: Some(output_root),
+        })
+        .unwrap();
+    record_build(
+        source.path(),
+        &"e".repeat(64),
+        &workspace,
+        std::slice::from_ref(&action),
+    );
+
+    for without_incremental_state in [false, true] {
+        let destination = tempfile::tempdir().unwrap();
+        let archive = source
+            .path()
+            .join(format!("{without_incremental_state}.tar"));
+        let additions = ExportAdditions {
+            without_incremental_state,
+            ..Default::default()
+        };
+        export_checkout_with(source.path(), &workspace, &archive, additions).unwrap();
+        assert_eq!(
+            import_archive(destination.path(), &archive)
+                .unwrap()
+                .actions,
+            1
+        );
+        let received = LocalCas::new(destination.path());
+        assert!(received.path_for(&output).unwrap().is_file());
+        assert_eq!(
+            received.path_for(&packed).unwrap().is_file(),
+            !without_incremental_state
+        );
+        assert!(
+            LocalActionCache::new(destination.path())
+                .find(&action)
+                .unwrap()
+                .is_some()
+        );
+    }
 }

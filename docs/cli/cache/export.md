@@ -24,4 +24,7 @@ The bundle also carries Cargo's scheduler state for each recorded workspace. Com
 - **`--no-workspace-state`** — Leave out Cargo's scheduler state, and with it the archive of each target directory.
 
   For an importer that has target directories of its own and only needs the compiled crates. The state can be larger than all of them together.
+- **`--no-incremental-state`** — Leave out the incremental state that results carry.
+
+  The importer restores the same results. Its first edit of a crate then compiles that crate from the start.
 - **`-h --help`** — Print help

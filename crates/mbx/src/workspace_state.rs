@@ -140,6 +140,7 @@ pub(crate) fn capture(store: &Path, targets: &[WorkspaceTarget]) -> Result<Expor
     Ok(ExportAdditions {
         attachments: BTreeMap::from([(ATTACHMENT.to_owned(), digest)]),
         objects,
+        ..Default::default()
     })
 }
 

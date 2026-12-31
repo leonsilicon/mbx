@@ -102,6 +102,12 @@ pub(super) struct ExportArgs {
     /// compiled crates. The state can be larger than all of them together.
     #[usage(long)]
     no_workspace_state: bool,
+    /// Leave out the incremental state that results carry.
+    ///
+    /// The importer restores the same results. Its first edit of a crate then
+    /// compiles that crate from the start.
+    #[usage(long)]
+    no_incremental_state: bool,
     /// Tar archive or directory to write.
     ///
     /// With `--format directory`, an existing directory is replaced only when it
@@ -157,6 +163,7 @@ pub(super) fn run(config: &Config, command: CacheCommands) -> Result<ExitCode> {
             args.group.as_deref(),
             args.format.parse()?,
             !args.no_workspace_state,
+            !args.no_incremental_state,
         )
         .map(|()| ExitCode::SUCCESS),
         CacheCommands::Import(args) => {
@@ -182,6 +189,7 @@ pub(super) fn cache_export(
     group: Option<&str>,
     form: store::ExportForm,
     with_workspace_state: bool,
+    with_incremental_state: bool,
 ) -> Result<()> {
     let working_dir = std::env::current_dir()?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -195,7 +203,7 @@ pub(super) fn cache_export(
             .into_iter()
             .collect(),
     };
-    let additions = if with_workspace_state {
+    let mut additions = if with_workspace_state {
         workspace_state::capture(&store_dir, &targets).unwrap_or_else(|error| {
             log::warn!("Cargo workspace state was not included in the cache export: {error}");
             store::ExportAdditions::default()
@@ -203,6 +211,7 @@ pub(super) fn cache_export(
     } else {
         store::ExportAdditions::default()
     };
+    additions.without_incremental_state = !with_incremental_state;
     let outcome = match group {
         Some(group) => store::export_group_as(&store_dir, group, archive, additions, form)?,
         None => store::export_checkout_as(&store_dir, &workspace, archive, additions, form)?,

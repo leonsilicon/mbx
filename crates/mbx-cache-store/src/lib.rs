@@ -191,6 +191,9 @@ pub struct ExportAdditions {
     pub attachments: BTreeMap<String, CacheDigest>,
     /// Every object the attachments reach, including the named objects.
     pub objects: BTreeSet<CacheDigest>,
+    /// Leave out the incremental state that results carry. They are complete
+    /// without it, and it can be larger than everything else together.
+    pub without_incremental_state: bool,
 }
 
 /// One Cargo workspace and the target directory recorded for its build.
@@ -811,7 +814,7 @@ fn export_receipts(
         eyre::bail!("combined export predictions exceed task manifest limits");
     }
     validate_export_additions(&additions)?;
-    let mut closure = strict_closure(store, &actions)?;
+    let mut closure = strict_closure(store, &actions, !additions.without_incremental_state)?;
     let cas = LocalCas::new(store);
     for digest in &additions.objects {
         require_object(&cas, &mut closure, digest)?;
@@ -1117,7 +1120,7 @@ pub fn import_archive_with_attachments(store: &Path, archive: &Path) -> Result<I
         eyre::bail!("unsupported or invalid cache export manifest");
     }
     let mut closure =
-        strict_closure(root, &actions).wrap_err("cache export is incomplete or corrupt")?;
+        strict_closure(root, &actions, true).wrap_err("cache export is incomplete or corrupt")?;
     let staged_cas = LocalCas::new(root);
     for digest in &manifest.objects {
         require_object(&staged_cas, &mut closure, digest)
@@ -1246,7 +1249,11 @@ struct PendingObject {
     path: PathBuf,
 }
 
-fn strict_closure(store: &Path, actions: &BTreeSet<CacheDigest>) -> Result<Closure> {
+fn strict_closure(
+    store: &Path,
+    actions: &BTreeSet<CacheDigest>,
+    with_incremental_state: bool,
+) -> Result<Closure> {
     let cas = LocalCas::new(store);
     let action_cache = mbx_cache_core::LocalActionCache::new(store);
     let mut closure = Closure::default();
@@ -1257,11 +1264,17 @@ fn strict_closure(store: &Path, actions: &BTreeSet<CacheDigest>) -> Result<Closu
             .ok_or_else(|| eyre::eyre!("action result is missing for {}", action.hash))?;
         closure.results.insert(action_cache.path_for(action)?);
         extend_result_closure(&cas, &mut closure, &mut directories, &result, true)?;
+        if with_incremental_state
+            && let Some(root) = &result.output_root
+            && let Some(state) = stored_state_object(&cas, root)
+        {
+            require_object(&cas, &mut closure, &state)?;
+        }
     }
     Ok(closure)
 }
 
-/// Walk one result's dependencies. Export/import validation hashes descriptors;
+/// Walk what one result needs, which its incremental state is not. Export/import validation hashes descriptors;
 /// checking an existing result for repair only needs presence and length checks.
 fn extend_result_closure(
     cas: &LocalCas,
@@ -1301,9 +1314,6 @@ fn extend_result_closure(
             for child in directory.directories {
                 nodes.push(child.digest);
             }
-        }
-        if let Some(state) = stored_state_object(cas, root) {
-            require_object(cas, closure, &state)?;
         }
     }
     Ok(())
