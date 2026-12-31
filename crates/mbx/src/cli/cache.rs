@@ -49,6 +49,13 @@ pub(super) enum CacheCommands {
     /// absent or empty, mbx restores that state too. mbx never replaces a
     /// non-empty target directory.
     Import(ImportArgs),
+    /// Serve this machine's store to other machines as a read-only remote cache.
+    ///
+    /// Everything this machine compiles is available at once and stays on its disk
+    /// only once. Other machines read it with `remote.url`. There is no
+    /// authentication and no encryption, so listen on a private address only. It
+    /// runs until it is stopped.
+    Serve(ServeArgs),
     /// Remove a workspace's managed target, learned incremental state, and cache claims.
     ///
     /// Provide exactly one of `<WORKSPACE>` or `--interactive`. mbx keeps a
@@ -116,6 +123,13 @@ pub(super) struct ExportArgs {
 }
 
 #[derive(usage_rs::Args)]
+pub(super) struct ServeArgs {
+    /// Address and port to listen on, such as `127.0.0.1:7276`.
+    #[usage(long, value_name = "ADDRESS")]
+    listen: String,
+}
+
+#[derive(usage_rs::Args)]
 pub(super) struct ImportArgs {
     /// Tar archive or directory to import.
     archive: PathBuf,
@@ -168,6 +182,17 @@ pub(super) fn run(config: &Config, command: CacheCommands) -> Result<ExitCode> {
         .map(|()| ExitCode::SUCCESS),
         CacheCommands::Import(args) => {
             cache_import(config, &args.archive).map(|()| ExitCode::SUCCESS)
+        }
+        CacheCommands::Serve(args) => {
+            let address = args
+                .listen
+                .parse()
+                .map_err(|_| eyre::eyre!("{:?} is not an IP address and port", args.listen))?;
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(crate::cache_server::serve(config.store_dir(), address))
+                .map(|()| ExitCode::SUCCESS)
         }
         CacheCommands::Remove(args) => {
             if args.interactive {

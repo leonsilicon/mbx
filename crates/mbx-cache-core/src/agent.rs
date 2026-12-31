@@ -30,6 +30,7 @@ mod manifest;
 mod prefetch;
 mod published;
 mod stats;
+mod store_predictions;
 mod wire;
 mod witnesses;
 
@@ -42,6 +43,7 @@ use prefetch::prediction_prefetch_group;
 #[cfg(test)]
 pub(crate) use prefetch::select_prefetch_actions;
 pub use published::{published_prediction_dir, published_prediction_path};
+pub use store_predictions::StorePredictions;
 pub use witnesses::{
     MAX_INTERFACE_WITNESSES, interface_witness_dir, interface_witness_path,
     read_interface_witnesses, record_interface_witness,
@@ -686,6 +688,50 @@ struct TaskActionState {
     /// Each adapter and prefetch group whose wave has started. `None` is the
     /// predictions an adapter recorded without a group.
     prefetched_groups: BTreeSet<(String, Option<String>)>,
+}
+
+/// The identities of the `limit` most recently written manifests in a directory.
+fn newest_task_identities(manifests: &Path, limit: usize) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(manifests) else {
+        return Vec::new();
+    };
+    let mut by_identity: BTreeMap<String, SystemTime> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(identity) = name
+            .strip_suffix(".bin")
+            .or_else(|| name.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        if validate_task_identity(identity).is_err() {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+            continue;
+        };
+        by_identity
+            .entry(identity.to_string())
+            .and_modify(|existing| {
+                if modified > *existing {
+                    *existing = modified;
+                }
+            })
+            .or_insert(modified);
+    }
+    let mut newest: Vec<(SystemTime, String)> = by_identity
+        .into_iter()
+        .map(|(identity, modified)| (modified, identity))
+        .collect();
+    newest.sort_by(|left, right| right.cmp(left));
+    newest
+        .into_iter()
+        .take(limit)
+        .map(|(_, identity)| identity)
+        .collect()
 }
 
 /// Match an invocation and, on the first match in its prefetch group, select
@@ -1747,46 +1793,7 @@ impl CacheAgent {
 
     /// The identities of the store's `limit` most recently written manifests.
     fn newest_task_identities(&self, limit: usize) -> Vec<String> {
-        let Ok(entries) = fs::read_dir(self.manifest_dir.as_path()) else {
-            return Vec::new();
-        };
-        let mut by_identity: BTreeMap<String, SystemTime> = BTreeMap::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let Some(identity) = name
-                .strip_suffix(".bin")
-                .or_else(|| name.strip_suffix(".json"))
-            else {
-                continue;
-            };
-            if validate_task_identity(identity).is_err() {
-                continue;
-            }
-            let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
-                continue;
-            };
-            by_identity
-                .entry(identity.to_string())
-                .and_modify(|existing| {
-                    if modified > *existing {
-                        *existing = modified;
-                    }
-                })
-                .or_insert(modified);
-        }
-        let mut manifests: Vec<(SystemTime, String)> = by_identity
-            .into_iter()
-            .map(|(identity, modified)| (modified, identity))
-            .collect();
-        manifests.sort_by(|left, right| right.cmp(left));
-        manifests
-            .into_iter()
-            .take(limit)
-            .map(|(_, identity)| identity)
-            .collect()
+        newest_task_identities(&self.manifest_dir, limit)
     }
 
     /// Cancel speculative downloads before the owning session exits.
@@ -2889,6 +2896,11 @@ impl CacheAgent {
             }
             AgentRequest::FindActionPrediction { task, invocation } => {
                 self.find_action_prediction(&task, &invocation).await
+            }
+            AgentRequest::FindRemoteActionPrediction { invocation } => {
+                Ok(AgentResponse::ActionPrediction {
+                    prediction: self.remote_prediction(&invocation).await,
+                })
             }
             AgentRequest::RecordActionPrediction { task, prediction } => {
                 self.publish_action_prediction(&task, prediction).await
@@ -3996,16 +4008,21 @@ impl CacheAgent {
             }
             None => None,
         };
+        let prediction = match prediction {
+            Some(prediction) => Some(prediction),
+            None => self.remote_prediction(invocation).await,
+        };
         Ok(AgentResponse::ActionPrediction { prediction })
     }
 
     /// Whether `task` uses the predictions of other tasks, and offers them its
     /// own before its build ends.
     ///
-    /// Only for a task that was offered fallbacks, and only without a remote,
-    /// which has to know where each prediction came from.
+    /// Only for a task that was offered fallbacks, and not where the build
+    /// publishes to a remote, which has to know where each prediction came from.
     fn shares_predictions(&self, task: &str) -> bool {
-        self.remote.is_none() && self.task_fallbacks.lock().unwrap().contains_key(task)
+        (self.remote.is_none() || !self.remote_mode.writes())
+            && self.task_fallbacks.lock().unwrap().contains_key(task)
     }
 
     /// The prediction another lockfile's builds recorded for an invocation that
@@ -4039,6 +4056,23 @@ impl CacheAgent {
         tokio::task::spawn_blocking(move || lenders.find(&invocation))
             .await
             .ok()?
+    }
+
+    /// The prediction a remote that answers them one at a time has for an
+    /// invocation. As sound as a borrowed one, and as little needed: a failure
+    /// only costs the prediction.
+    async fn remote_prediction(&self, invocation: &CacheDigest) -> Option<ActionPrediction> {
+        let remote = self.remote.as_ref().filter(|_| self.remote_mode.reads())?;
+        let _permit = self.remote_transfers.acquire().await.ok()?;
+        match remote.get_action_prediction(invocation).await {
+            Ok(prediction) => prediction,
+            Err(error) => {
+                if self.note_remote_failure(&error) {
+                    warn!("remote action prediction lookup failed: {error}");
+                }
+                None
+            }
+        }
     }
 
     /// The prediction a build published for an invocation that no manifest had

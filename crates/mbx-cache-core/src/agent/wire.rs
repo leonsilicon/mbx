@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Wire protocol version used between an in-process cache agent and its shims.
-pub const AGENT_PROTOCOL_VERSION: u8 = 16;
+pub const AGENT_PROTOCOL_VERSION: u8 = 17;
 
 /// Facts the compiler wrapper determined about one action, recorded on its
 /// session event row. Every field is optional, and absent means unknown.
@@ -329,6 +329,13 @@ pub enum AgentRequest {
     FindActionPrediction {
         /// Stable task identity.
         task: String,
+        /// Digest of the compiler invocation without discovered inputs.
+        invocation: CacheDigest,
+    },
+    /// Find the prediction that the remote has for an invocation, after the
+    /// result that an earlier one led to was missing: it may name inputs that
+    /// the earlier one doesn't know of.
+    FindRemoteActionPrediction {
         /// Digest of the compiler invocation without discovered inputs.
         invocation: CacheDigest,
     },

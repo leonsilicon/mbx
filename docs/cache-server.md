@@ -11,6 +11,11 @@ namespace isolation, and streaming blob packs. It also serves
 [protocol](/protocol-compatibility) works with mbx; this page documents the
 reference implementation.
 
+If one machine compiles everything that the others need, it can serve its own
+store instead: `mbx cache serve --listen <address>`. That is read-only, needs no
+database and no second copy of anything, and has no authentication, so listen
+on a private network only. The others set `remote.url` to it.
+
 ## Run it
 
 The server repository includes a Docker Compose development stack that runs

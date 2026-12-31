@@ -27,6 +27,8 @@ fslock = "0.2"
 find-msvc-tools = "0.1"
 flate2 = "1"
 hex = "0.4"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 jiff = { version = "1.0", default-features = false, features = ["std"] }
 log = "0.4"
 memchr = "2"

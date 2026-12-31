@@ -69,6 +69,7 @@ mod build_server;
 #[allow(dead_code)]
 #[path = "../launcher/main.rs"]
 mod build_script_launcher;
+mod cache_server;
 mod cargo_layout;
 mod cc;
 mod compiler_warm;

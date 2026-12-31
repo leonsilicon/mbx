@@ -77,6 +77,8 @@ mod out_dir_state;
 mod restored_binaries;
 #[path = "build/semantic_oracle.rs"]
 mod semantic_oracle;
+#[path = "build/served_store.rs"]
+mod served_store;
 #[path = "build/shared_state.rs"]
 mod shared_state;
 #[cfg(unix)]

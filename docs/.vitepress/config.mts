@@ -177,6 +177,7 @@ export default defineConfig({
                 collapsed: true,
                 items: [
                   { text: "dir", link: "/cli/cache/dir" },
+                  { text: "serve", link: "/cli/cache/serve" },
                   { text: "stats", link: "/cli/cache/stats" },
                   { text: "projects", link: "/cli/cache/projects" },
                   { text: "largest", link: "/cli/cache/largest" },

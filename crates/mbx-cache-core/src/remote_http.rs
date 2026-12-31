@@ -8,13 +8,13 @@ use crate::reachability::Reachability;
 use crate::stall::StallBudget;
 use crate::upload_timer::{UploadTimer, diagnostic_chunk};
 use crate::{
-    ACTION_PROMISE_MEDIA_TYPE, ACTION_RESULT_BATCH_MEDIA_TYPE, ACTION_RESULT_MEDIA_TYPE,
-    ActionPromiseCompletion, ActionPromiseJoin, ActionPromiseState, BLOB_MEDIA_TYPE,
-    BLOB_PACK_BLOBS_HEADER, BLOB_PACK_BYTES_HEADER, BLOB_PACK_HEADER_BYTES, BLOB_PACK_MAGIC,
-    BLOB_PACK_MEDIA_TYPE, BLOB_PACK_RECEIPT_MEDIA_TYPE, BLOB_PACK_TIMEOUT_BYTES_PER_UNIT,
-    BLOB_PACK_TIMEOUT_ITEMS_PER_UNIT, BlobPackReceipt, BlobSource, BlobUpload, CacheDigest,
-    Capabilities, DIGEST_LIST_MEDIA_TYPE, DigestAlgorithm, MAX_ACTION_BATCH_ITEMS,
-    MAX_ACTION_RESULT_BYTES, MAX_REMOTE_BLOB_BYTES, MAX_REMOTE_JSON_BYTES,
+    ACTION_PREDICTION_MEDIA_TYPE, ACTION_PROMISE_MEDIA_TYPE, ACTION_RESULT_BATCH_MEDIA_TYPE,
+    ACTION_RESULT_MEDIA_TYPE, ActionPrediction, ActionPromiseCompletion, ActionPromiseJoin,
+    ActionPromiseState, BLOB_MEDIA_TYPE, BLOB_PACK_BLOBS_HEADER, BLOB_PACK_BYTES_HEADER,
+    BLOB_PACK_HEADER_BYTES, BLOB_PACK_MAGIC, BLOB_PACK_MEDIA_TYPE, BLOB_PACK_RECEIPT_MEDIA_TYPE,
+    BLOB_PACK_TIMEOUT_BYTES_PER_UNIT, BLOB_PACK_TIMEOUT_ITEMS_PER_UNIT, BlobPackReceipt,
+    BlobSource, BlobUpload, CacheDigest, Capabilities, DIGEST_LIST_MEDIA_TYPE, DigestAlgorithm,
+    MAX_ACTION_BATCH_ITEMS, MAX_ACTION_RESULT_BYTES, MAX_REMOTE_BLOB_BYTES, MAX_REMOTE_JSON_BYTES,
     MAX_STAGED_BLOB_PACK_BYTES, MAX_STAGED_BLOB_PACK_ITEMS, ManifestPutOutcome, NAMESPACE_HEADER,
     PACK_STREAM_CHUNK_BYTES, PROTOCOL_HEADER, PROTOCOL_VERSION, RemoteActionManifest,
     RemoteActionResult, RemoteBlobAbsent, RemoteBlobPack, RemoteCacheConfig,
@@ -151,6 +151,7 @@ struct NegotiatedCapabilities {
     action_batches: Option<usize>,
     zstd_uploads: bool,
     action_promises: bool,
+    action_predictions: bool,
     /// The newest action descriptor schema the server accepts, per action kind.
     ///
     /// Empty when the server advertises none, which says nothing about what it
@@ -423,6 +424,14 @@ impl HttpRemoteCache {
         ))?)
     }
 
+    fn action_prediction_endpoint(&self, invocation: &CacheDigest) -> Result<Url> {
+        invocation.validate()?;
+        Ok(self.base_url.join(&format!(
+            "v{PROTOCOL_VERSION}/action-predictions/{}/{}/{}",
+            invocation.algorithm, invocation.hash, invocation.size
+        ))?)
+    }
+
     fn capabilities_endpoint(&self) -> Result<Url> {
         Ok(self
             .base_url
@@ -577,6 +586,7 @@ impl HttpRemoteCache {
             action_batches,
             zstd_uploads,
             action_promises: capabilities.features.action_promises,
+            action_predictions: capabilities.features.action_predictions,
             action_schemas: Arc::new(
                 capabilities
                     .action_kinds
@@ -803,6 +813,45 @@ impl HttpRemoteCache {
             bail!("remote action result does not match requested action");
         }
         Ok(result)
+    }
+
+    pub(crate) async fn serves_predictions(&self) -> Result<bool> {
+        Ok(self.negotiated_capabilities().await?.action_predictions)
+    }
+
+    pub(crate) async fn get_action_prediction(
+        &self,
+        invocation: &CacheDigest,
+    ) -> Result<Option<ActionPrediction>> {
+        if !self.serves_predictions().await? {
+            return Ok(None);
+        }
+        let url = self.action_prediction_endpoint(invocation)?;
+        retry_async("GET", &url, self.retries, || async {
+            let request = self
+                .request(
+                    reqwest::Method::GET,
+                    url.clone(),
+                    ACTION_PREDICTION_MEDIA_TYPE,
+                )
+                .await?;
+            let response = self.send(request).await?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            let bytes = read_bounded_json(
+                error_for_status_with_body(response).await?,
+                "action prediction",
+            )
+            .await?;
+            let prediction: ActionPrediction = serde_json::from_slice(&bytes)?;
+            prediction.validate()?;
+            if prediction.invocation != *invocation {
+                bail!("remote cache returned a prediction for another invocation");
+            }
+            Ok(Some(prediction))
+        })
+        .await
     }
 
     pub(crate) async fn action_batch_limit(&self) -> Result<Option<usize>> {

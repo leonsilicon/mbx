@@ -255,6 +255,14 @@ impl CacheAgent {
         if !self.remote_mode.reads() || self.remote.is_none() {
             return;
         }
+        // A manifest keeps the predictions of many past states of the code.
+        // Where each result is one short request away, downloading all of them
+        // ahead would fill the store with what no build here will use.
+        if let Some(remote) = &self.remote
+            && matches!(remote.serves_predictions().await, Ok(true))
+        {
+            return;
+        }
         self.stats.prefetch_runs.fetch_add(1, Ordering::Relaxed);
         // Runs for different prefetch groups overlap; count that time once.
         let _timer = self.stats.prefetch_duration.start();

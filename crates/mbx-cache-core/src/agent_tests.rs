@@ -2267,7 +2267,7 @@ async fn predictions_are_only_published_and_found_by_tasks_that_share_them() {
         .with_status(404)
         .create_async()
         .await;
-    let remote = remote_agent(&server, cache.clone(), RemoteCacheMode::ReadOnly);
+    let remote = remote_agent(&server, cache.clone(), RemoteCacheMode::ReadWrite);
     remote.register_task_fallbacks(&task, Vec::new).unwrap();
     let run = remote.begin_task(&task).await.unwrap();
     publish_prediction(&remote, &run, &unit).await;
@@ -2276,6 +2276,66 @@ async fn predictions_are_only_published_and_found_by_tasks_that_share_them() {
     remote.published.write(&other).unwrap();
     assert_eq!(find_prediction(&remote, &run, "other").await, None);
     assert_eq!(find_prediction(&alone, &alone_run, "other").await, None);
+
+    // One that only reads from it never tells it.
+    let reader = remote_agent(&server, cache, RemoteCacheMode::ReadOnly);
+    reader.register_task_fallbacks(&task, Vec::new).unwrap();
+    let run = reader.begin_task(&task).await.unwrap();
+    assert_eq!(find_prediction(&reader, &run, "other").await, Some(other));
+}
+
+#[tokio::test]
+async fn a_remote_answers_what_no_local_build_predicted_and_is_not_prefetched_from() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let task = "a".repeat(64);
+    let mut known = seeded_predictions(&["known"]).remove(0);
+    known.action = CacheDigest::blake3(b"collected here");
+    let unit = seeded_predictions(&["unit"]).remove(0);
+    let mut server = mockito::Server::new_async().await;
+    let _capabilities = server
+        .mock("GET", "/v1/capabilities")
+        .with_body(r#"{"protocol":{"major":1,"minor":0},"features":{"action_predictions":true}}"#)
+        .create_async()
+        .await;
+    let prediction = server
+        .mock(
+            "GET",
+            format!(
+                "/v1/action-predictions/blake3/{}/{}",
+                unit.invocation.hash, unit.invocation.size
+            )
+            .as_str(),
+        )
+        .with_body(serde_json::to_vec(&unit).unwrap())
+        .expect(2)
+        .create_async()
+        .await;
+    let prefetched = server
+        .mock("GET", action_path(&known.action).as_str())
+        .expect(0)
+        .create_async()
+        .await;
+    let agent = remote_agent(&server, cache, RemoteCacheMode::ReadOnly);
+    agent
+        .persist_task_manifest(&TaskActionManifest {
+            version: TASK_ACTION_MANIFEST_VERSION,
+            task: task.clone(),
+            predictions: vec![known.clone()],
+        })
+        .unwrap();
+
+    let run = agent.begin_task(&task).await.unwrap();
+    agent.wait_for_prefetches().await;
+    assert_eq!(find_prediction(&agent, &run, "known").await, Some(known));
+    assert_eq!(
+        find_prediction(&agent, &run, "unit").await,
+        Some(unit.clone())
+    );
+    assert_eq!(find_prediction(&agent, &run, "nowhere").await, None);
+    assert_eq!(agent.remote_prediction(&unit.invocation).await, Some(unit));
+    prediction.assert_async().await;
+    prefetched.assert_async().await;
 }
 
 #[tokio::test]

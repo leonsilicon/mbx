@@ -62,10 +62,10 @@ pub use agent::{
     FileDigestResolution, FileDigestScope, FileIdentity, FileObjectIdentity, FileSnapshot,
     HitSourceStats, IncrementalState, InterfaceOutcome, MAX_INTERFACE_WITNESSES, NoFileDigestCache,
     PinnedFile, PinnedState, RecordedFileDigest, RestoreStats, SharedStateMetrics,
-    TASK_MANIFEST_GENERATION, ValidatedFileDigest, WrapperSpan, WrapperTiming, compiler_record_dir,
-    compiler_record_path, decode_task_manifest_bin, digest_file, digest_file_validated,
-    encode_task_manifest_bin, generation_task_identity, interface_witness_dir,
-    interface_witness_path, is_task_identity, merge_task_action_predictions,
+    StorePredictions, TASK_MANIFEST_GENERATION, ValidatedFileDigest, WrapperSpan, WrapperTiming,
+    compiler_record_dir, compiler_record_path, decode_task_manifest_bin, digest_file,
+    digest_file_validated, encode_task_manifest_bin, generation_task_identity,
+    interface_witness_dir, interface_witness_path, is_task_identity, merge_task_action_predictions,
     published_prediction_dir, published_prediction_path, read_interface_witnesses,
     read_task_manifest, record_interface_witness, task_manifest_actions, task_manifest_exists,
     task_manifest_index_dir, task_manifest_index_path, write_task_manifest,
@@ -78,13 +78,13 @@ pub use local::{
     record_file_use,
 };
 pub use mbx_cache_protocol::{
-    ACTION_PROMISE_MEDIA_TYPE, ACTION_RESULT_BATCH_MEDIA_TYPE, ACTION_RESULT_MEDIA_TYPE,
-    ActionPrediction, ActionPromiseCompletion, ActionPromiseJoin, ActionPromiseState,
-    ActionResult as RemoteActionResult, BLOB_MEDIA_TYPE, BLOB_PACK_BLOBS_HEADER,
-    BLOB_PACK_BYTES_HEADER, BLOB_PACK_HEADER_BYTES, BLOB_PACK_MAGIC, BLOB_PACK_MEDIA_TYPE,
-    BLOB_PACK_RECEIPT_MEDIA_TYPE, CLIENT_METADATA_MEDIA_TYPE, Capabilities, CapabilityFeatures,
-    CapabilityLimits, CapabilityProtocol, CcMetadata, DIGEST_LIST_MEDIA_TYPE, DIRECTORY_MEDIA_TYPE,
-    Digest as CacheDigest, DigestAlgorithm, Directory as CacheDirectory,
+    ACTION_PREDICTION_MEDIA_TYPE, ACTION_PROMISE_MEDIA_TYPE, ACTION_RESULT_BATCH_MEDIA_TYPE,
+    ACTION_RESULT_MEDIA_TYPE, ActionPrediction, ActionPromiseCompletion, ActionPromiseJoin,
+    ActionPromiseState, ActionResult as RemoteActionResult, BLOB_MEDIA_TYPE,
+    BLOB_PACK_BLOBS_HEADER, BLOB_PACK_BYTES_HEADER, BLOB_PACK_HEADER_BYTES, BLOB_PACK_MAGIC,
+    BLOB_PACK_MEDIA_TYPE, BLOB_PACK_RECEIPT_MEDIA_TYPE, CLIENT_METADATA_MEDIA_TYPE, Capabilities,
+    CapabilityFeatures, CapabilityLimits, CapabilityProtocol, CcMetadata, DIGEST_LIST_MEDIA_TYPE,
+    DIRECTORY_MEDIA_TYPE, Digest as CacheDigest, DigestAlgorithm, Directory as CacheDirectory,
     DirectoryNode as CacheDirectoryNode, FileNode as CacheFileNode, MAX_ACTION_PREDICTION_PAYLOAD,
     MAX_ACTION_PROMISE_CLAIM_BYTES, NAMESPACE_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION,
     RustcMetadata, SymlinkNode as CacheSymlinkNode, TASK_ACTION_MANIFEST_MEDIA_TYPE,
@@ -584,6 +584,26 @@ impl RemoteCacheClient {
             Backend::Http(client) => client.action_batch_limit().await,
             Backend::S3(store) => store.action_batch_limit().await,
             Backend::Oci(store) => store.action_batch_limit().await,
+        }
+    }
+
+    /// Whether the service answers predictions one invocation at a time.
+    pub(crate) async fn serves_predictions(&self) -> Result<bool> {
+        match &self.backend {
+            Backend::Http(client) => client.serves_predictions().await,
+            Backend::S3(_) | Backend::Oci(_) => Ok(false),
+        }
+    }
+
+    /// The newest prediction the service has for an invocation, whichever task
+    /// recorded it. `None` also means that it answers no such requests.
+    pub async fn get_action_prediction(
+        &self,
+        invocation: &CacheDigest,
+    ) -> Result<Option<ActionPrediction>> {
+        match &self.backend {
+            Backend::Http(client) => client.get_action_prediction(invocation).await,
+            Backend::S3(_) | Backend::Oci(_) => Ok(None),
         }
     }
 

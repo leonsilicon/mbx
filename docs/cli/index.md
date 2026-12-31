@@ -31,6 +31,7 @@
 - [`mbx cache <SUBCOMMAND>`](/cli/cache.md)
 - [`mbx cache trace <SESSION>`](/cli/cache/trace.md)
 - [`mbx cache dir [--json]`](/cli/cache/dir.md)
+- [`mbx cache serve <--listen <ADDRESS>>`](/cli/cache/serve.md)
 - [`mbx cache stats [--json]`](/cli/cache/stats.md)
 - [`mbx cache projects`](/cli/cache/projects.md)
 - [`mbx cache largest [--limit <LIMIT>]`](/cli/cache/largest.md)

@@ -3660,9 +3660,9 @@ pub(crate) fn request_agent(requests: &[AgentRequest]) -> Result<Vec<AgentRespon
     let _phase = requests
         .first()
         .and_then(|request| match request {
-            AgentRequest::FindActionResult { .. } | AgentRequest::FindActionPrediction { .. } => {
-                Some("lookup")
-            }
+            AgentRequest::FindActionResult { .. }
+            | AgentRequest::FindActionPrediction { .. }
+            | AgentRequest::FindRemoteActionPrediction { .. } => Some("lookup"),
             AgentRequest::FindBlobs { .. } => Some("blob_transfer"),
             AgentRequest::JoinActionPromise { .. } => Some("flight_wait"),
             AgentRequest::ResolveFileDigests { .. } | AgentRequest::FindFileDigests { .. } => {

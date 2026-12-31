@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-const AGENT_FIXTURE: &str = include_str!("fixtures/agent-protocol-v16.jsonl");
+const AGENT_FIXTURE: &str = include_str!("fixtures/agent-protocol-v17.jsonl");
 
 fn digest() -> CacheDigest {
     CacheDigest {
@@ -228,6 +228,12 @@ fn requests() -> Vec<(&'static str, AgentRequest)> {
             "request.find_action_prediction",
             AgentRequest::FindActionPrediction {
                 task: "task-id".into(),
+                invocation: digest(),
+            },
+        ),
+        (
+            "request.find_remote_action_prediction",
+            AgentRequest::FindRemoteActionPrediction {
                 invocation: digest(),
             },
         ),
@@ -479,7 +485,7 @@ fn assert_fixture<T: Serialize>(expected: &mut BTreeMap<&str, &str>, name: &str,
 }
 
 #[test]
-fn agent_protocol_v16_shapes_match_the_conformance_fixture() {
+fn agent_protocol_v17_shapes_match_the_conformance_fixture() {
     let mut expected = fixture();
     for line in AGENT_FIXTURE.lines() {
         let (name, json) = line
@@ -557,7 +563,7 @@ fn agent_protocol_v16_shapes_match_the_conformance_fixture() {
 
 #[test]
 fn protocol_constants_match_the_contract() {
-    assert_eq!(AGENT_PROTOCOL_VERSION, 16);
+    assert_eq!(AGENT_PROTOCOL_VERSION, 17);
     assert_eq!(PROTOCOL_VERSION, 1);
     assert_eq!(
         ACTION_RESULT_MEDIA_TYPE,
@@ -612,6 +618,7 @@ define_variant_coverage!(request_variant_name, EXPECTED_REQUEST_VARIANTS, AgentR
     AgentRequest::RecordActionVerification { .. } => "record_action_verification",
     AgentRequest::StoreActionResult { .. } => "store_action_result",
     AgentRequest::FindActionPrediction { .. } => "find_action_prediction",
+    AgentRequest::FindRemoteActionPrediction { .. } => "find_remote_action_prediction",
     AgentRequest::RecordActionPrediction { .. } => "record_action_prediction",
     AgentRequest::FindExecutableIdentity { .. } => "find_executable_identity",
     AgentRequest::StoreExecutableIdentity { .. } => "store_executable_identity",

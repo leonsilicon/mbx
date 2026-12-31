@@ -25,6 +25,8 @@ pub const ACTION_RESULT_MEDIA_TYPE: &str = "application/vnd.mbx.cache-action-res
 pub const DIRECTORY_MEDIA_TYPE: &str = "application/vnd.mbx.cache-directory.v1+json";
 /// Media type for adapter-specific action metadata blobs.
 pub const CLIENT_METADATA_MEDIA_TYPE: &str = "application/vnd.mbx.cache-client-metadata.v1+json";
+/// Media type for a single action prediction.
+pub const ACTION_PREDICTION_MEDIA_TYPE: &str = "application/vnd.mbx.action-prediction.v1+json";
 /// Media type for task-to-action prediction manifests.
 pub const TASK_ACTION_MANIFEST_MEDIA_TYPE: &str =
     "application/vnd.mbx.cache-task-action-manifest.v1+json";
@@ -633,6 +635,12 @@ pub struct CapabilityFeatures {
     /// Invocation-wide claim and promise endpoints are available.
     #[serde(default)]
     pub action_promises: bool,
+    /// Predictions are answered one invocation at a time.
+    ///
+    /// Such a service needs no manifests, and a client that reads from it
+    /// downloads what its build asks for instead of prefetching.
+    #[serde(default)]
+    pub action_predictions: bool,
 }
 
 /// Server-advertised request and object limits.

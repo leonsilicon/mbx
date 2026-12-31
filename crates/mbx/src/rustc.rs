@@ -713,7 +713,32 @@ fn compile_cached(
             }
         }
     }
-    // Neither lookup restored the crate: take back the private plan set aside.
+    // What this machine knows of the crate's inputs may predate a file that it
+    // has gained or lost. Whoever compiled it since then knows better.
+    if !private_inputs && !verify {
+        match restore_remote_prediction(
+            &compilation,
+            &outputs,
+            &mut action_lookup_attempted,
+            learned_enabled,
+        ) {
+            Ok(Some(cached)) => {
+                mark_host_outputs(&invocation, &arguments, &outputs, &cached.action);
+                let _ = replay_bytes(&cached.stdout, &cached.stderr);
+                return Ok(ExitCode::SUCCESS);
+            }
+            Ok(None) => {}
+            Err(error) if is_missing_compiler_input(&error) => {
+                session::report_shim_debug(&format!(
+                    "a remote prediction was not restored: {error:#}"
+                ));
+            }
+            Err(error) => {
+                session::report_restore_failure("a remote prediction was not restored", &error);
+            }
+        }
+    }
+    // No lookup restored the crate: take back the private plan set aside.
     if let Some(hot) = hot_after_lookup {
         learned = hot;
     }
@@ -4289,6 +4314,49 @@ fn restore_predicted_result(
         learned_enabled,
         learned,
         diagnostic,
+    )
+}
+
+/// Restore through the newest prediction that the remote has for this unit.
+fn restore_remote_prediction(
+    compilation: &Compilation<'_>,
+    outputs: &RustcOutputs,
+    action_lookup_attempted: &mut bool,
+    learned_enabled: bool,
+) -> Result<Option<CachedCompilation>> {
+    let Compilation {
+        invocation,
+        working_dir,
+        portable,
+        ..
+    } = compilation;
+    let context = base_action_context(compilation.rustc, working_dir, portable, invocation)?;
+    let invocation_digest = compilation.invocation_digest_with(&context)?;
+    let responses = session::request_agent(&[AgentRequest::FindRemoteActionPrediction {
+        invocation: invocation_digest.clone(),
+    }])?;
+    let prediction = match responses.into_iter().next() {
+        Some(AgentResponse::ActionPrediction {
+            prediction: Some(prediction),
+        }) if prediction.adapter == "rustc" => prediction,
+        Some(AgentResponse::ActionPrediction { .. }) => return Ok(None),
+        Some(AgentResponse::Error { message }) => bail!(message),
+        _ => bail!("cache agent returned an unexpected action prediction response"),
+    };
+    restore_prediction_payload(
+        compilation,
+        outputs,
+        context,
+        &invocation_digest,
+        &prediction.payload,
+        None,
+        &compilation.aliases,
+        true,
+        action_lookup_attempted,
+        learned_enabled,
+        // The plan of an edit was made from this machine's own record.
+        &mut LearnedPlan::default(),
+        None,
     )
 }
 

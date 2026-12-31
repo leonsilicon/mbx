@@ -18,6 +18,7 @@ Three subcommands change files. `export` writes a cache export. `import` adds on
 - [`mbx cache largest [--limit <LIMIT>]`](/cli/cache/largest.md)
 - [`mbx cache projects`](/cli/cache/projects.md)
 - [`mbx cache remove [--interactive] [WORKSPACE]`](/cli/cache/remove.md)
+- [`mbx cache serve <--listen <ADDRESS>>`](/cli/cache/serve.md)
 - [`mbx cache stats [--json]`](/cli/cache/stats.md)
 - [`mbx cache trace <SESSION>`](/cli/cache/trace.md)
 - [`mbx cache verify`](/cli/cache/verify.md)

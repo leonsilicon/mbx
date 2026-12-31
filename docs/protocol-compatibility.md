@@ -28,7 +28,7 @@ the handshake and do not exchange cache requests. Adding, removing, or changing
 a request or response therefore requires incrementing `AGENT_PROTOCOL_VERSION`.
 
 `crates/mbx-cache-core/tests/agent_protocol.rs` exercises every request and
-response variant against `tests/fixtures/agent-protocol-v16.jsonl`. Its exhaustive
+response variant against `tests/fixtures/agent-protocol-v17.jsonl`. Its exhaustive
 matches make a newly added variant fail to compile until the fixture and the
 protocol-version decision are reviewed together.
 
@@ -52,6 +52,7 @@ including when different applications embed the client and agent.
 | v14 | Compiler CPU time avoided on `record_action_hit` restore statistics |
 | v15 | `shared_state` on compile metadata records incremental state carried with cached results |
 | v16 | `link` on `store_blob` lets the store hard-link a compiler output it cannot clone |
+| v17 | `find_remote_action_prediction` asks a remote for its own prediction of an invocation |
 
 Debug logs forwarded with `record_debug` keep their module target for
 filtering and do not count against the agent's allowance of warning and
@@ -76,6 +77,7 @@ these resources:
 | capabilities | `GET /v1/capabilities` | JSON capability document |
 | action result | `GET`/`PUT /v1/action-results/{algorithm}/{hash}/{size}` | `application/vnd.mbx.cache-action-result.v1+json` |
 | action manifest | `GET`/`PUT /v1/action-manifests/{algorithm}/{hash}/{size}` | `application/vnd.mbx.cache-task-action-manifest.v1+json` |
+| action prediction | `GET /v1/action-predictions/{algorithm}/{hash}/{size}` | `application/vnd.mbx.action-prediction.v1+json` |
 | action result batch | `POST /v1/action-results:batch` | `application/vnd.mbx.cache-action-result-batch.v1+json` |
 | action promise | `POST`/`PUT /v1/action-promises/{algorithm}/{hash}/{size}` | `application/vnd.mbx.cache-action-promise.v1+json` |
 | blob | `GET`/`PUT /v1/blobs/{algorithm}/{hash}/{size}` | media type requested by the caller |
@@ -89,6 +91,12 @@ the single-object resources when a feature is not advertised. It also falls
 back when an advertised endpoint answers `404`, `405`, or `501`, and then
 stops using that extension for the rest of the client session. A server does
 not need any of these extensions to serve the baseline.
+
+Action predictions, gated by `features.action_predictions`, answer the newest
+prediction of one invocation, whichever task recorded it, or `404`. Such a
+server needs no manifests. A client asks it for the units it has no prediction
+for, and once more when its own prediction led to no result. It prefetches
+nothing from it, because a manifest names results of many past states.
 
 Action promises, gated by `features.action_promises`, let one client claim a
 compilation so that other clients can wait for its result instead of
