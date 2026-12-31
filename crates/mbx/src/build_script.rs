@@ -2316,13 +2316,17 @@ fn modified_since(
 
 /// The roots whose paths an output may embed, named by the variables that
 /// hold them. Each has its own placeholder in the cached directives.
-const EMBEDDABLE_ROOTS: [&str; 6] = [
+///
+/// `HOST_CC` stands for the folder of mbx's compiler shims, and for nothing
+/// where another compiler was chosen.
+const EMBEDDABLE_ROOTS: [&str; 7] = [
     "OUT_DIR",
     "CARGO_MANIFEST_DIR",
     session::WORKSPACE_ROOT_ENV,
     session::TARGET_DIR_ENV,
     "CARGO_HOME",
     "HOME",
+    "HOST_CC",
 ];
 
 /// A Windows verbatim path as most programs write it: `\\?\C:\work` as
@@ -2350,9 +2354,15 @@ fn embedded_root_needles(
 ) -> Vec<(&'static str, BTreeSet<String>)> {
     let mut roots = Vec::new();
     for name in EMBEDDABLE_ROOTS {
-        let Some(value) = environment(name).filter(|value| !value.is_empty()) else {
+        let Some(mut value) = environment(name).filter(|value| !value.is_empty()) else {
             continue;
         };
+        if name == "HOST_CC" {
+            let Some((folder, _)) = value.to_str().and_then(native_shim) else {
+                continue;
+            };
+            value = folder.into();
+        }
         let mut needles = BTreeSet::new();
         if let Ok(resolved) = std::fs::canonicalize(&value) {
             let resolved = resolved.to_string_lossy().into_owned();
@@ -3121,8 +3131,27 @@ fn normalize_environment_value(value: &str, mappings: &[PathMapping]) -> String 
 
 /// What the key records of one environment value: the digest of its portable
 /// spelling, so checkouts agree on it and the value itself is never stored.
+///
+/// A compiler that is mbx's own shim counts by the shim's name alone. Its
+/// folder is named after where mbx is installed, which says nothing about the
+/// compiler and differs for every user. An output that contains the folder is
+/// keyed on it as an embedded root.
 fn environment_digest(value: &str, mappings: &[PathMapping]) -> String {
+    if let Some((_, name)) = native_shim(value) {
+        return CacheDigest::blake3(format!("${{mbx_shims}}/{name}").as_bytes()).hash;
+    }
     CacheDigest::blake3(normalize_environment_value(value, mappings).as_bytes()).hash
+}
+
+/// The folder and the name of the C or C++ shim at `path`, if it is one.
+fn native_shim(path: &str) -> Option<(&str, &str)> {
+    let (folder, name) = path.rsplit_once(['/', '\\'])?;
+    let (parent, installation) = folder.rsplit_once(['/', '\\'])?;
+    let is_shim = name.starts_with("mbx-")
+        && installation.len() == 64
+        && installation.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && parent.ends_with("native");
+    is_shim.then_some((folder, name))
 }
 
 /// Cargo-provided values that are implicit inputs to the build-script unit.
@@ -4035,6 +4064,36 @@ mod tests {
             .unwrap();
         assert!(parsed.default_package);
         assert_eq!(parsed.inputs, ["${build_script_manifest_dir}"]);
+    }
+
+    #[test]
+    fn a_compiler_shim_counts_by_its_name_and_not_by_where_mbx_is_installed() {
+        let shim = |home: &str, installation: &str, name: &str| {
+            format!("{home}/mbx/shims/native/{}/{name}", installation.repeat(64))
+        };
+        let [one, two] = [("/Users/one", "a"), ("/Volumes/two", "b")]
+            .map(|(home, installation)| shim(home, installation, "mbx-c"));
+        assert_eq!(environment_digest(&one, &[]), environment_digest(&two, &[]));
+        assert_ne!(
+            environment_digest(&one, &[]),
+            environment_digest(&shim("/Users/one", "a", "mbx-cxx"), &[])
+        );
+        assert_ne!(
+            environment_digest("/usr/bin/cc", &[]),
+            environment_digest("/opt/bin/cc", &[])
+        );
+
+        // An output that names it can only be used where it is.
+        let roots = |compiler: &str| {
+            embedded_root_needles(|name| (name == "HOST_CC").then(|| compiler.into()))
+        };
+        let out_dir = tempfile::tempdir().unwrap();
+        std::fs::write(out_dir.path().join("CMakeCache.txt"), format!("CC={one}")).unwrap();
+        let (found, _) = search_output_tree(out_dir.path(), &roots(&one), None).unwrap();
+        assert_eq!(found, ["HOST_CC"]);
+        let (found, _) = search_output_tree(out_dir.path(), &roots(&two), None).unwrap();
+        assert!(found.is_empty());
+        assert!(roots("cc").is_empty());
     }
 
     #[test]

@@ -1,9 +1,10 @@
 use crate::materialize::{
     CachedCompilation, CachedOutput, Materialization, StagedOutputs, apply_file_mode,
     denormalize_output_json, denormalize_output_text, executable_mode_matches, exit_code,
-    file_mode, find_blobs, normalize_output_text, persist_outputs, read_canonical_blob,
-    read_verified_blob, record_action_hit_with_metadata, record_verification, replay_bytes,
-    resolve_executable, stage_verified_cached_output, staging_directory, validate_file_mode,
+    file_mode, find_blobs, normalize_output_text, normalize_output_text_with_aliases,
+    persist_outputs, read_canonical_blob, read_verified_blob, record_action_hit_with_metadata,
+    record_verification, replay_bytes, resolve_executable, stage_verified_cached_output,
+    staging_directory, validate_file_mode,
 };
 use crate::{incremental, session, util::workspace_root};
 use eyre::{Context, Result, bail};
@@ -4992,15 +4993,90 @@ fn quoted_files(stderr: &[u8], working_dir: &Path) -> BTreeSet<PathBuf> {
 
 /// `.used` with placeholders in place of this machine's paths. Only its text
 /// has any; the numbers after it must stay as they are.
+///
+/// rustc resolves the path of every `--extern`, and a managed target directory
+/// is behind a symlink, so resolved roots count as well.
 fn normalize_used_items(bytes: &[u8], mappings: &[PathMapping]) -> Vec<u8> {
     let (text, keys) = bytes.split_at(UsedItems::text_len(bytes));
-    [normalize_output_text(text, mappings).as_slice(), keys].concat()
+    [
+        normalize_output_text_with_aliases(text, mappings).as_slice(),
+        keys,
+    ]
+    .concat()
 }
 
 /// The reverse of [`normalize_used_items`].
 fn denormalize_used_items(bytes: &[u8], mappings: &[PathMapping]) -> Vec<u8> {
     let (text, keys) = bytes.split_at(UsedItems::text_len(bytes));
-    [denormalize_output_text(text, mappings).as_slice(), keys].concat()
+    let text = denormalize_output_text(text, mappings);
+    [with_crates_of_this_target(&text, mappings).as_slice(), keys].concat()
+}
+
+/// The text of a `.used` whose lines name a managed target directory other
+/// than this one, with the same crates of this one instead.
+///
+/// Until resolved roots got placeholders, results were stored with such lines.
+/// Nothing else is wrong with them: their keys never had these paths. The
+/// folder of a crate is named after its unit, so one that exists here is the
+/// same unit.
+fn with_crates_of_this_target(text: &[u8], mappings: &[PathMapping]) -> Vec<u8> {
+    let roots = ["profile", "host_profile"]
+        .iter()
+        .filter_map(|placeholder| {
+            mappings
+                .iter()
+                .find(|mapping| mapping.placeholder == *placeholder)
+        })
+        .map(|mapping| mapping.root.as_path())
+        .collect::<Vec<_>>();
+    let target = mappings
+        .iter()
+        .find(|mapping| mapping.placeholder == "target")
+        .map(|mapping| mapping.root.as_path());
+    let here = |line: &str| -> Option<String> {
+        let path = line.splitn(3, ' ').nth(2)?;
+        let start = line.len() - path.len();
+        if roots
+            .iter()
+            .chain(&target)
+            .any(|root| Path::new(path).starts_with(root))
+        {
+            return None;
+        }
+        let below = below_managed_target(path)?;
+        let unit = ["build/", "deps/"].iter().find_map(|folder| {
+            let at = below.find(&format!("/{folder}"))?;
+            Some(&below[at + 1..])
+        })?;
+        roots
+            .iter()
+            .map(|root| root.join(unit))
+            .chain(target.map(|root| root.join(below)))
+            .find(|path| path.with_extension("rmeta").exists() || path.exists())
+            .and_then(|path| Some(format!("{}{}", &line[..start], path.to_str()?)))
+    };
+    let Ok(lines) = std::str::from_utf8(text) else {
+        return text.to_vec();
+    };
+    lines
+        .split_inclusive('\n')
+        .map(|line| {
+            let (path, end) = line
+                .strip_suffix('\n')
+                .map_or((line, ""), |path| (path, "\n"));
+            here(path).map_or_else(|| line.to_owned(), |path| path + end)
+        })
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// What follows `targets/v1/<key>/` in a path, the folder that mbx manages for
+/// one workspace.
+fn below_managed_target(path: &str) -> Option<&str> {
+    const MANAGED: &str = "/targets/v1/";
+    let (_, below) = path.split_once(MANAGED)?;
+    let (key, below) = below.split_once('/')?;
+    (key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(below)
 }
 
 /// The key of the compilation that just ran, refusing one whose inputs no

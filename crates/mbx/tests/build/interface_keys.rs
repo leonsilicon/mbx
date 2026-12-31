@@ -105,7 +105,8 @@ fn compile(arguments: &[String]) {
     let mut below = BTreeMap::new();
     let mut pending = values(arguments, "--extern")
         .iter()
-        .filter_map(|value| Some(PathBuf::from(value.split_once('=')?.1)))
+        // As rustc does.
+        .filter_map(|value| std::fs::canonicalize(value.split_once('=')?.1).ok())
         .collect::<Vec<_>>();
     while let Some(artifact) = pending.pop() {
         let rmeta = artifact.with_extension("rmeta");

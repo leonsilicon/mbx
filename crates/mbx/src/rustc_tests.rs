@@ -1433,6 +1433,43 @@ fn discards_every_modeled_compiler_output() {
     discard_compiler_outputs(&outputs).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn used_items_name_no_target_directory_of_another_machine() {
+    let directory = tempfile::tempdir().unwrap();
+    let physical = directory.path().canonicalize().unwrap().join("store");
+    let unit = "build/base/0123/out/libbase-0123.rmeta";
+    std::fs::create_dir_all(physical.join("dev/build/base/0123/out")).unwrap();
+    std::fs::write(physical.join("dev").join(unit), "").unwrap();
+    let target = directory.path().join("target");
+    std::os::unix::fs::symlink(&physical, &target).unwrap();
+    let mappings = [
+        PathMapping::new(target.join("dev"), "profile"),
+        PathMapping::new(&target, "target"),
+    ];
+    let line = |path: String| format!("01 0 {path}\n\n").into_bytes();
+    let here = line(format!("{}/dev/{unit}", target.display()));
+
+    // rustc wrote where the symlink leads.
+    let stored = normalize_used_items(
+        &line(format!("{}/dev/{unit}", physical.display())),
+        &mappings,
+    );
+    assert_eq!(stored, line(format!("${{profile}}/{unit}")));
+    assert_eq!(denormalize_used_items(&stored, &mappings), here);
+
+    // Stored with the path of a machine whose profile has another name.
+    let managed = format!("/elsewhere/targets/v1/{}", "a".repeat(64));
+    let old = line(format!("{managed}/release/{unit}"));
+    assert_eq!(denormalize_used_items(&old, &mappings), here);
+
+    // No such crate is here, so there is nothing better to say.
+    let unknown = line(format!(
+        "{managed}/release/build/gone/4567/out/libgone-4567.rmeta"
+    ));
+    assert_eq!(denormalize_used_items(&unknown, &mappings), unknown);
+}
+
 #[test]
 fn only_the_text_of_used_items_names_this_checkout() {
     let mappings = [PathMapping::new("/checkout/target", "target")];
