@@ -1463,6 +1463,22 @@ fn used_items_name_no_target_directory_of_another_machine() {
     let old = line(format!("{managed}/release/{unit}"));
     assert_eq!(denormalize_used_items(&old, &mappings), here);
 
+    // Stored by another profile of this very directory.
+    let managed_here = directory
+        .path()
+        .join(format!("targets/v1/{}", "b".repeat(64)));
+    std::fs::create_dir_all(managed_here.join("dev/build/base/0123/out")).unwrap();
+    std::fs::create_dir_all(managed_here.join("test/build/base/0123/out")).unwrap();
+    for profile in ["dev", "test"] {
+        std::fs::write(managed_here.join(profile).join(unit), "").unwrap();
+    }
+    let of = |profile: &str| line(format!("{}/{profile}/{unit}", managed_here.display()));
+    let own = [
+        PathMapping::new(managed_here.join("dev"), "profile"),
+        PathMapping::new(&managed_here, "target"),
+    ];
+    assert_eq!(denormalize_used_items(&of("test"), &own), of("dev"));
+
     // No such crate is here, so there is nothing better to say.
     let unknown = line(format!(
         "{managed}/release/build/gone/4567/out/libgone-4567.rmeta"

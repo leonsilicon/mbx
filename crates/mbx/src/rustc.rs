@@ -5008,15 +5008,18 @@ fn normalize_used_items(bytes: &[u8], mappings: &[PathMapping]) -> Vec<u8> {
 /// The reverse of [`normalize_used_items`].
 fn denormalize_used_items(bytes: &[u8], mappings: &[PathMapping]) -> Vec<u8> {
     let (text, keys) = bytes.split_at(UsedItems::text_len(bytes));
-    let text = denormalize_output_text(text, mappings);
-    [with_crates_of_this_target(&text, mappings).as_slice(), keys].concat()
+    let text = with_crates_of_this_target(text, mappings);
+    [denormalize_output_text(&text, mappings).as_slice(), keys].concat()
 }
 
-/// The text of a `.used` whose lines name a managed target directory other
-/// than this one, with the same crates of this one instead.
+/// The stored text of a `.used` whose lines name a managed target directory
+/// without a placeholder, with the same crates of this one instead.
+///
+/// It can be this very directory: a result that another profile stored names
+/// the crates of that profile, which are none of this compilation's.
 ///
 /// Until resolved roots got placeholders, results were stored with such lines.
-/// Nothing else is wrong with them: their keys never had these paths. The
+/// Their keys are still right: those were made from resolved paths. The
 /// folder of a crate is named after its unit, so one that exists here is the
 /// same unit.
 fn with_crates_of_this_target(text: &[u8], mappings: &[PathMapping]) -> Vec<u8> {
@@ -5036,13 +5039,6 @@ fn with_crates_of_this_target(text: &[u8], mappings: &[PathMapping]) -> Vec<u8> 
     let here = |line: &str| -> Option<String> {
         let path = line.splitn(3, ' ').nth(2)?;
         let start = line.len() - path.len();
-        if roots
-            .iter()
-            .chain(&target)
-            .any(|root| Path::new(path).starts_with(root))
-        {
-            return None;
-        }
         let below = below_managed_target(path)?;
         let unit = ["build/", "deps/"].iter().find_map(|folder| {
             let at = below.find(&format!("/{folder}"))?;
