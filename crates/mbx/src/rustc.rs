@@ -4389,10 +4389,12 @@ fn restore_prediction_payload(
         portable,
         ..
     } = compilation;
-    let input_prediction: RustcInputPrediction = serde_json::from_str(payload)?;
+    let mut input_prediction: RustcInputPrediction = serde_json::from_str(payload)?;
     if String::from_utf8(canonical_json(&input_prediction)?)? != payload {
         bail!("the rustc action prediction is not canonical");
     }
+    input_prediction.inputs =
+        with_inputs_of_this_profile(input_prediction.inputs, &context.path_mappings);
     let discovered = input_prediction.discover(
         working_dir,
         &context.path_mappings,
@@ -5064,6 +5066,44 @@ fn with_crates_of_this_target(text: &[u8], mappings: &[PathMapping]) -> Vec<u8> 
         })
         .collect::<String>()
         .into_bytes()
+}
+
+/// Predicted inputs, with the crates of this profile in place of the same ones
+/// of another profile.
+///
+/// A list of used items that another profile had stored led to the crates of
+/// that profile, and so did the predictions and keys made from it. A machine
+/// that never built the other profile has none of those files. One that did
+/// would keep finding the result under a key that no other machine arrives at.
+fn with_inputs_of_this_profile(inputs: Vec<String>, mappings: &[PathMapping]) -> Vec<String> {
+    let roots = ["profile", "host_profile"]
+        .iter()
+        .filter_map(|placeholder| {
+            mappings
+                .iter()
+                .find(|mapping| mapping.placeholder == *placeholder)
+        })
+        .collect::<Vec<_>>();
+    let here = |input: &str| -> Option<String> {
+        let below = input.strip_prefix("${target}/")?;
+        let is_crate = [".rmeta", ".rlib", ".dylib", ".so"]
+            .iter()
+            .any(|extension| input.ends_with(extension));
+        let unit = &below[below.find("/build/").filter(|_| is_crate)? + 1..];
+        roots
+            .iter()
+            .find(|mapping| mapping.root.join(unit).is_file())
+            .map(|mapping| format!("${{{}}}/{unit}", mapping.placeholder))
+    };
+    if !inputs.iter().any(|input| here(input).is_some()) {
+        return inputs;
+    }
+    inputs
+        .into_iter()
+        .map(|input| here(&input).unwrap_or(input))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// What follows `targets/v1/<key>/` in a path, the folder that mbx manages for

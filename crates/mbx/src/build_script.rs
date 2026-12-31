@@ -3146,12 +3146,14 @@ fn environment_digest(value: &str, mappings: &[PathMapping]) -> String {
 /// The folder and the name of the C or C++ shim at `path`, if it is one.
 fn native_shim(path: &str) -> Option<(&str, &str)> {
     let (folder, name) = path.rsplit_once(['/', '\\'])?;
-    let (parent, installation) = folder.rsplit_once(['/', '\\'])?;
-    let is_shim = name.starts_with("mbx-")
-        && installation.len() == 64
-        && installation.bytes().all(|byte| byte.is_ascii_hexdigit())
+    let (parent, last) = folder.rsplit_once(['/', '\\'])?;
+    // Builds get the forwarder, which is the same for every installation that
+    // shares the folder, or an installation's own shim where there is none.
+    let forwarder = last == "stable" && parent.ends_with("shims");
+    let installation = last.len() == 64
+        && last.bytes().all(|byte| byte.is_ascii_hexdigit())
         && parent.ends_with("native");
-    is_shim.then_some((folder, name))
+    (name.starts_with("mbx-") && (forwarder || installation)).then_some((folder, name))
 }
 
 /// Cargo-provided values that are implicit inputs to the build-script unit.
@@ -4074,6 +4076,14 @@ mod tests {
         let [one, two] = [("/Users/one", "a"), ("/Volumes/two", "b")]
             .map(|(home, installation)| shim(home, installation, "mbx-c"));
         assert_eq!(environment_digest(&one, &[]), environment_digest(&two, &[]));
+        // The path that builds get.
+        for home in ["/Users/one", "/Volumes/two"] {
+            let forwarder = format!("{home}/mbx/shims/stable/mbx-c");
+            assert_eq!(
+                environment_digest(&forwarder, &[]),
+                environment_digest(&one, &[])
+            );
+        }
         assert_ne!(
             environment_digest(&one, &[]),
             environment_digest(&shim("/Users/one", "a", "mbx-cxx"), &[])

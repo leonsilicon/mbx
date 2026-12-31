@@ -1487,6 +1487,38 @@ fn used_items_name_no_target_directory_of_another_machine() {
 }
 
 #[test]
+fn predicted_crates_of_another_profile_are_looked_for_in_this_one() {
+    let target = tempfile::tempdir().unwrap();
+    let unit = "build/base/0123/out/libbase-0123.rmeta";
+    std::fs::create_dir_all(target.path().join("dev/build/base/0123/out")).unwrap();
+    std::fs::write(target.path().join("dev").join(unit), "").unwrap();
+    let mappings = [
+        PathMapping::new(target.path().join("dev"), "profile"),
+        PathMapping::new(target.path(), "target"),
+    ];
+    let inputs = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    let source = "${workspace}/src/lib.rs";
+    let own = format!("${{profile}}/{unit}");
+    let foreign = format!("${{target}}/debug/{unit}");
+    let gone = "${target}/debug/build/gone/4567/out/libgone-4567.rmeta";
+    assert_eq!(
+        with_inputs_of_this_profile(inputs(&[&own, &foreign, gone, source]), &mappings),
+        inputs(&[&own, gone, source])
+    );
+    let correct = inputs(&[source, &own]);
+    assert_eq!(
+        with_inputs_of_this_profile(correct.clone(), &mappings),
+        correct
+    );
+}
+
+#[test]
 fn only_the_text_of_used_items_names_this_checkout() {
     let mappings = [PathMapping::new("/checkout/target", "target")];
     // Keys whose bytes happen to spell the path, or a placeholder.
