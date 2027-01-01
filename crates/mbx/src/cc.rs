@@ -59,7 +59,14 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     let identity = compiler_identity(compiler, language)?;
     // Prefix maps enter the final parse so they are keyed like caller flags.
     // Named preprocessor output retains its original path spellings instead.
-    let preprocessing = CcInvocation::parse_for(arguments, identity.family)?.is_preprocessing();
+    let parsed = CcInvocation::parse_for(arguments, identity.family)?;
+    let preprocessing = parsed.is_preprocessing();
+    let relative = if preprocessing {
+        None
+    } else {
+        with_relative_lto_source(arguments, identity.family, parsed.source(), &working_dir)
+    };
+    let arguments = relative.as_deref().unwrap_or(arguments);
     let portable = if preprocessing {
         // Preprocessor output retains literal line markers and macro values;
         // its action identity includes the working directory and path roots.
@@ -690,6 +697,61 @@ fn shared_workspace_root(family: CcCompilerFamily) -> Vec<String> {
         .flatten()
         .filter_map(|path| path.to_str().map(str::to_owned))
         .collect()
+}
+
+/// Name the source of a link-time-optimized compilation relative to the
+/// working directory, if it is below that.
+///
+/// Such an object is LLVM bitcode, whose `source_filename` is the source as the
+/// command line spells it. No prefix map reaches it, so two machines with other
+/// home directories made two objects of one registry crate, and everything that
+/// has the object among its inputs was compiled on both. A build script passes
+/// absolute sources and runs in its package, so what is left is the path within
+/// the package. `__FILE__` of the source itself becomes that path too.
+fn with_relative_lto_source(
+    arguments: &[OsString],
+    family: CcCompilerFamily,
+    source: &Path,
+    working_dir: &Path,
+) -> Option<Vec<OsString>> {
+    if !matches!(
+        family,
+        CcCompilerFamily::Clang | CcCompilerFamily::AppleClang
+    ) {
+        return None;
+    }
+    // The last one counts, as it does for the compiler.
+    let optimizes_at_link = arguments
+        .iter()
+        .filter_map(|argument| argument.to_str())
+        .rfind(|argument| {
+            *argument == "-flto" || argument.starts_with("-flto=") || *argument == "-fno-lto"
+        })
+        .is_some_and(|argument| argument != "-fno-lto");
+    if !optimizes_at_link {
+        return None;
+    }
+    let relative = source.strip_prefix(working_dir).ok()?;
+    // Such a name would be read as an option or a response file.
+    if relative.as_os_str().is_empty()
+        || relative
+            .to_str()
+            .is_none_or(|name| name.starts_with(['-', '@']))
+    {
+        return None;
+    }
+    // The source can also be the value of an option, such as `-include`.
+    let mut named = arguments
+        .iter()
+        .enumerate()
+        .filter(|(_, argument)| Path::new(argument) == source);
+    let (index, _) = named.next()?;
+    if named.next().is_some() {
+        return None;
+    }
+    let mut arguments = arguments.to_vec();
+    arguments[index] = relative.into();
+    Some(arguments)
 }
 
 /// Place the workspace root among the more specific directories.

@@ -1019,3 +1019,71 @@ fn probe_msvc_accepts_the_real_compiler() {
         mbx_cache_cc::CcCompilerFamily::Msvc
     );
 }
+
+/// Bitcode keeps the source as the command line spells it, which no prefix map
+/// changes, so the object of a registry crate named the user's home directory.
+#[test]
+fn a_link_time_optimized_source_is_named_within_its_package() {
+    let package = Path::new("/home/first/registry/ring-0.17.14");
+    let source = package.join("crypto/montgomery.c");
+    let command = |flags: &[&str]| {
+        flags
+            .iter()
+            .map(OsString::from)
+            .chain(["-c".into(), source.clone().into_os_string()])
+            .collect::<Vec<_>>()
+    };
+    let clang = CcCompilerFamily::Clang;
+    let relative = |arguments: &[OsString], family, working_dir: &Path| {
+        with_relative_lto_source(arguments, family, &source, working_dir)
+    };
+    for flag in ["-flto", "-flto=thin"] {
+        assert_eq!(
+            relative(&command(&[flag]), clang, package).unwrap(),
+            [flag, "-c", "crypto/montgomery.c"].map(OsString::from)
+        );
+    }
+    // Everything else keeps the command as it is.
+    for flags in [&["-O3"][..], &["-flto=thin", "-fno-lto"]] {
+        assert_eq!(relative(&command(flags), clang, package), None);
+    }
+    let lto = command(&["-flto=thin"]);
+    assert_eq!(relative(&lto, CcCompilerFamily::Gcc, package), None);
+    assert_eq!(relative(&lto, clang, Path::new("/elsewhere")), None);
+    let included = command(&["-flto", "-include", source.to_str().unwrap()]);
+    assert_eq!(relative(&included, clang, package), None);
+}
+
+/// The claim the change rests on, asked of the compiler itself.
+#[cfg(target_os = "macos")]
+#[test]
+fn two_copies_of_a_package_give_the_same_bitcode() {
+    let directory = tempfile::tempdir().unwrap();
+    let object = |name: &str| {
+        let package = std::fs::canonicalize(directory.path()).unwrap().join(name);
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        let source = package.join("src/one.c");
+        std::fs::write(&source, "int one(void) { return 1; }\n").unwrap();
+        let output = package.join("one.o");
+        let arguments = [
+            "-flto=thin".into(),
+            "-c".into(),
+            source.clone().into_os_string(),
+            "-o".into(),
+            output.clone().into_os_string(),
+        ];
+        let arguments =
+            with_relative_lto_source(&arguments, CcCompilerFamily::AppleClang, &source, &package)
+                .unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/cc")
+                .args(arguments)
+                .current_dir(&package)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::read(output).unwrap()
+    };
+    assert_eq!(object("first"), object("the-second"));
+}
