@@ -65,13 +65,20 @@ const FLAG_RESERVED: u8 = 1 << 7;
 /// graph name, and a bound on a checkout that keeps renaming its outputs.
 const MAX_PERSISTED_ENTRIES: usize = 256 * 1024;
 
-/// Above this many entries, a save checks each one's file still exists and
-/// drops the ones whose file is gone. Below it the check is skipped: it costs
-/// a stat per entry on every build, and an entry for a vanished file is only
-/// dead weight, never a wrong answer, since the identity it answers under
-/// can no longer match anything. A checkout that keeps renaming its outputs
-/// therefore grows to this size once, is swept back down, and repeats.
+/// What a ledger that outgrew [`MAX_PERSISTED_ENTRIES`] is cut down to, so
+/// that the sweep of all of it comes once in many builds.
+const ENTRIES_AFTER_CUT: usize = MAX_PERSISTED_ENTRIES / 8 * 7;
+
+/// Above this many entries, a save checks that the files of some of them still
+/// exist and drops the entries whose file is gone. Below it the check is
+/// skipped: an entry for a vanished file is only dead weight, never a wrong
+/// answer, since the identity it answers under can no longer match anything.
 const SWEEP_ABOVE_ENTRIES: usize = 64 * 1024;
+
+/// Entries one save checks. Each costs a stat, and Cargo's caller waits for
+/// them: all of a store's entries took a minute on an external disk. Each save
+/// checks other ones, so a vanished file's entry goes within some builds.
+const SWEPT_PER_SAVE: usize = 4 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(serde::Serialize))]
@@ -254,8 +261,12 @@ fn save_sweeping_above_for_boot(
             .map(|((scope, _), record)| (scope, record))
             .collect()
     };
-    let mut entries = if merged.len() > sweep_above {
-        with_existing_files(merged)
+    let mut entries = if merged.len() > MAX_PERSISTED_ENTRIES {
+        let all = 0..merged.len();
+        with_existing_files(merged, all)
+    } else if merged.len() > sweep_above {
+        let some = swept_now(merged.len(), SWEPT_PER_SAVE, SystemTime::now());
+        with_existing_files(merged, some)
     } else {
         merged
     };
@@ -268,7 +279,7 @@ fn save_sweeping_above_for_boot(
                 .cmp(b_scope)
                 .then_with(|| a.file.path.cmp(&b.file.path))
         });
-        entries.drain(..entries.len() - MAX_PERSISTED_ENTRIES);
+        entries.drain(..entries.len() - ENTRIES_AFTER_CUT);
     }
     let count = entries.len();
     let bytes = encode_binary(&entries, current_boot_tag())?;
@@ -277,20 +288,26 @@ fn save_sweeping_above_for_boot(
     Ok(count)
 }
 
-/// The entries whose file still exists.
-///
-/// A store whose live entries alone are above [`SWEEP_ABOVE_ENTRIES`] is swept
-/// at the end of every build, and one stat after the other took a second for
-/// 150,000 of them.
+/// The share of `count` entries that a save at `now` checks: at most `limit` of
+/// them, and another share at another time.
+fn swept_now(count: usize, limit: usize, now: SystemTime) -> std::ops::Range<usize> {
+    let shares = count.div_ceil(limit).max(1);
+    let time = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let share = (time.as_micros() % shares as u128) as usize;
+    share * limit..((share + 1) * limit).min(count)
+}
+
+/// The entries whose file still exists, and those outside `checked`.
 fn with_existing_files(
     mut entries: Vec<(FileDigestScope, RecordedFileDigest)>,
+    checked: std::ops::Range<usize>,
 ) -> Vec<(FileDigestScope, RecordedFileDigest)> {
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(8);
-    let share = entries.len().div_ceil(workers).max(1);
+    let share = checked.len().div_ceil(workers).max(1);
     let exists: Vec<bool> = std::thread::scope(|scope| {
-        let shares: Vec<_> = entries
+        let shares: Vec<_> = entries[checked.clone()]
             .chunks(share)
             .map(|entries| {
                 scope.spawn(|| {
@@ -306,8 +323,15 @@ fn with_existing_files(
             .flat_map(|share| share.join().expect("a ledger sweep panicked"))
             .collect()
     });
-    let mut exists = exists.into_iter();
-    entries.retain(|_| exists.next().unwrap_or(true));
+    let mut index = 0_usize;
+    entries.retain(|_| {
+        let kept = index
+            .checked_sub(checked.start)
+            .and_then(|place| exists.get(place).copied())
+            .unwrap_or(true);
+        index += 1;
+        kept
+    });
     entries
 }
 
@@ -719,6 +743,32 @@ mod tests {
             1
         );
         assert_eq!(load(state.path()), vec![entries[0].clone()]);
+    }
+
+    #[test]
+    fn a_sweep_checks_only_its_share_and_every_share_has_its_turn() {
+        let files = tempfile::tempdir().unwrap();
+        let entries: Vec<_> = (0..10)
+            .map(|index| {
+                let file = files.path().join(format!("lib{index}.rlib"));
+                std::fs::write(&file, b"gone").unwrap();
+                let entry = (FileDigestScope::Content, record(&file));
+                std::fs::remove_file(&file).unwrap();
+                entry
+            })
+            .collect();
+
+        let kept = with_existing_files(entries.clone(), 4..8);
+        assert_eq!(kept, [&entries[..4], &entries[8..]].concat());
+
+        let mut seen = [false; 10];
+        for micros in 0..3 {
+            let now = UNIX_EPOCH + Duration::from_micros(micros);
+            let share = swept_now(entries.len(), 4, now);
+            assert!(share.len() <= 4);
+            seen[share].fill(true);
+        }
+        assert_eq!(seen, [true; 10]);
     }
 
     #[test]
