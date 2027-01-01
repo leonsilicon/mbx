@@ -511,6 +511,13 @@ fn copy_unit(
 #[cfg(unix)]
 pub(crate) const LAUNCHER_ROOT_MARKER: &str = ".mbx-launcher-root";
 
+/// The file in a profile directory that records that none of its units holds
+/// a launcher. Build scripts run on the host, so a profile below another
+/// target never does, and without this every command listed all of its units
+/// again. Installing a launcher removes it.
+#[cfg(unix)]
+pub(crate) const NO_LAUNCHERS_MARKER: &str = ".mbx-no-launchers";
+
 /// Repair the launchers of every profile below `root`, whether it sits there
 /// directly (`debug`) or below a target triple (`<triple>/debug`). Profiles are
 /// found on disk rather than from the command line, since Cargo configuration
@@ -560,8 +567,10 @@ pub(crate) fn launcher_root(profile: &Path) -> Option<Vec<u8>> {
 ///   running mbx is pinned under each name a launcher still uses, which any
 ///   mbx can stand in for.
 ///
-/// Costs one small read for a profile that is in order, and a listing of the
-/// unit directories for one that pins nothing.
+/// Costs one small read for a profile that is in order. One that pins nothing
+/// has its unit directories listed once, and is then recorded as having no
+/// launcher. Only a directory Cargo has locked is recorded: what else has a
+/// `build` in it is left as it was found.
 #[cfg(unix)]
 pub(crate) fn repair_launchers(profile: &Path, wait: bool) {
     let shims = profile.join(".mbx-build-script-shims");
@@ -569,8 +578,24 @@ pub(crate) fn repair_launchers(profile: &Path, wait: bool) {
     // Looked for before anything is written, so a directory that is no
     // profile, or a profile mbx put no launcher in, is left as it was found.
     if !shims.is_dir() {
+        let none = profile.join(NO_LAUNCHERS_MARKER);
+        if none.exists() {
+            return;
+        }
         let (found, unread) = launchers(&build);
         if found.is_empty() {
+            // Another command may have installed the first one meanwhile, and
+            // pins its binary before it writes the launcher.
+            if unread.is_none()
+                && build.is_dir()
+                && profile.join(".cargo-lock").exists()
+                && !shims.exists()
+            {
+                let _ = std::fs::write(&none, "");
+                if shims.exists() {
+                    let _ = std::fs::remove_file(&none);
+                }
+            }
             // Nothing says mbx was ever here, so this is not worth a warning.
             if let Some(error) = unread {
                 log::debug!(

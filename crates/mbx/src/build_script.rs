@@ -297,6 +297,7 @@ fn install_launcher_below(
         .join("mbx");
     let pinned = profile.join(&relative);
     install_pinned_binary(mbx, &pinned)?;
+    let _ = std::fs::remove_file(profile.join(crate::target_seed::NO_LAUNCHERS_MARKER));
     // Name the pinned binary as the interpreter when the kernel can take it
     // from a shebang. A shell launcher drops every variable whose name is not
     // a shell identifier (dash does), and Cargo passes some, such as tauri's

@@ -632,6 +632,34 @@ fn a_build_script_that_cannot_be_read_leaves_the_profile_to_be_repaired_again() 
     assert!(marker.exists());
 }
 
+/// A profile below another target holds no launcher, and listing its thousands
+/// of units again would delay every command.
+#[cfg(unix)]
+#[test]
+fn a_cargo_profile_without_launchers_is_listed_once() {
+    let target = tempfile::tempdir().unwrap();
+    let profile = target.path().join("aarch64-apple-ios/release");
+    unit(&profile, "serde", "0123456789abcdef");
+    std::fs::write(profile.join(".cargo-lock"), "").unwrap();
+    let marker = profile.join(NO_LAUNCHERS_MARKER);
+
+    repair_all_launchers(target.path(), &[]);
+    assert!(marker.exists(), "the profile should be recorded");
+
+    // One that appears without mbx is not looked for again.
+    let script = shebang_launcher(&profile, "libc-fedcba9876543210", &profile, "89ef4567");
+    repair_all_launchers(target.path(), &[]);
+    assert_eq!(pinned_len(&profile, "89ef4567"), None);
+
+    // One that mbx installs ends the record.
+    let mbx = std::env::current_exe().unwrap();
+    crate::build_script::replace_launcher(&mbx, &script, &profile, 3).unwrap();
+    assert!(
+        !marker.exists(),
+        "an installed launcher should end the record"
+    );
+}
+
 /// Every directory below a target directory is looked at, so one that holds
 /// no launcher has to come through untouched: a profile built without mbx, or
 /// with build-script caching off, and whatever else has a `build` in it.
