@@ -238,7 +238,7 @@ impl PathAliases {
                 }
             } else {
                 let resolved = if depth == 0 {
-                    std::fs::canonicalize(&directory)
+                    canonical_directory(&directory)
                 } else {
                     self.canonicalize(&directory)
                 };
@@ -295,6 +295,10 @@ impl PathAliases {
         if parent.as_os_str().is_empty() {
             return std::fs::canonicalize(path);
         }
+        #[cfg(target_os = "macos")]
+        if let Some(resolved) = self.canonicalize_in_parent(path, parent, name) {
+            return resolved;
+        }
         // Release the lookup before inserting a newly resolved parent.
         let known = self.directories.borrow().get(parent).cloned();
         let resolved_parent = match known {
@@ -330,6 +334,47 @@ impl PathAliases {
         }
     }
 
+    /// Resolve `path` through its parent without listing that.
+    ///
+    /// A crate names one file in the directory of each dependency, and the
+    /// listing would serve only that one: a build of 1,400 cached crates listed
+    /// 88,000 directories. `None` leaves everything that is not a plain file or
+    /// directory under the name it was asked for to the walk below.
+    #[cfg(target_os = "macos")]
+    fn canonicalize_in_parent(
+        &self,
+        path: &Path,
+        parent: &Path,
+        name: &std::ffi::OsStr,
+    ) -> Option<std::io::Result<PathBuf>> {
+        if !parent.is_absolute() {
+            return None;
+        }
+        let known = self.files.borrow().get(parent).cloned().or_else(|| {
+            let directories = self.directories.borrow();
+            Some(directories.get(parent)?.path.clone())
+        });
+        let physical = match known {
+            Some(physical) => physical,
+            None => {
+                let physical = match canonical_directory(parent) {
+                    Ok(physical) => physical,
+                    Err(error) => return Some(Err(error)),
+                };
+                self.files
+                    .borrow_mut()
+                    .insert(parent.to_path_buf(), physical.clone());
+                physical
+            }
+        };
+        let candidate = physical.join(name);
+        if is_stored_as(&candidate, name) {
+            return Some(Ok(candidate));
+        }
+        // A link, another case, or nothing at all.
+        Some(std::fs::canonicalize(path))
+    }
+
     /// Windows keeps the plain call: its canonical paths are verbatim, and a
     /// junction is not what `is_symlink` reports.
     #[cfg(windows)]
@@ -345,27 +390,74 @@ impl PathAliases {
     }
 }
 
+/// `std::fs::canonicalize` for what is usually a directory.
+///
+/// macOS's `realpath` asks for each component on the way, a dozen calls for one
+/// of Cargo's directories, and a crate resolves tens of them. The filesystem
+/// gives a directory's whole path in one.
+pub fn canonical_directory(path: &Path) -> std::io::Result<PathBuf> {
+    // It may name the data volume by its mount point, which `realpath` doesn't.
+    #[cfg(target_os = "macos")]
+    if let Some(physical) = directory_path(path)
+        && !physical.starts_with("/System/Volumes")
+    {
+        return Ok(physical);
+    }
+    std::fs::canonicalize(path)
+}
+
 /// The path the filesystem itself gives a directory, following links to it.
 ///
 /// Only for directories: a file with several hard links has several names, and
 /// the filesystem may answer with one that was not asked about.
 #[cfg(target_os = "macos")]
 fn directory_path(path: &Path) -> Option<PathBuf> {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::ffi::OsStringExt;
 
-    // The reply: its length, the object type, then an offset (from the
-    // reference's own position) and a length, NUL included, for the path.
-    const TYPE: usize = 4;
-    const REFERENCE: usize = 8;
-    const HEADER: usize = 16;
     // `sys/vnode.h`; the libc crate does not have it.
     const VDIR: u32 = 2;
+    // The object type comes before the path.
+    let (kind, text) = typed_attribute(path, libc::ATTR_CMN_FULLPATH, 8, 4, 0)?;
+    (kind == VDIR && text.starts_with(b"/"))
+        .then(|| PathBuf::from(std::ffi::OsString::from_vec(text)))
+}
+
+/// Whether the filesystem has `path` under exactly `name`, and not as a link.
+///
+/// A volume that folds case finds a file by another spelling than its own, and
+/// a file with several hard links may answer with the name of another one.
+#[cfg(target_os = "macos")]
+fn is_stored_as(path: &Path, name: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    const VLNK: u32 = 5;
+    // The name comes before the object type.
+    typed_attribute(path, libc::ATTR_CMN_NAME, 4, 12, libc::FSOPT_NOFOLLOW)
+        .is_some_and(|(kind, text)| kind != VLNK && text == name.as_bytes())
+}
+
+/// The object type of `path` and one of its attributes that is a text. The
+/// reply has them in the order of their bits, which `reference` and `kind`
+/// follow: where the text's reference and the type are.
+#[cfg(target_os = "macos")]
+fn typed_attribute(
+    path: &Path,
+    attribute: u32,
+    reference: usize,
+    kind: usize,
+    options: u32,
+) -> Option<(u32, Vec<u8>)> {
+    use std::os::unix::ffi::OsStrExt;
+
+    // The reply: its length, the object type, and an offset (from the
+    // reference's own position) and a length, NUL included, for the text.
+    const HEADER: usize = 16;
 
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut request = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
-        commonattr: libc::ATTR_CMN_OBJTYPE | libc::ATTR_CMN_FULLPATH,
+        commonattr: libc::ATTR_CMN_OBJTYPE | attribute,
         volattr: 0,
         dirattr: 0,
         fileattr: 0,
@@ -380,27 +472,29 @@ fn directory_path(path: &Path) -> Option<PathBuf> {
             std::ptr::from_mut(&mut request).cast(),
             reply.as_mut_ptr().cast(),
             reply.len(),
-            0,
+            options,
         )
     };
     if status != 0 {
         return None;
     }
     let word = |at: usize| Some(u32::from_ne_bytes(reply.get(at..at + 4)?.try_into().ok()?));
-    if word(TYPE)? != VDIR {
-        return None;
-    }
-    let start = REFERENCE.checked_add(word(REFERENCE)? as usize)?;
-    let end = start.checked_add(word(REFERENCE + 4)? as usize)?;
+    let start = reference.checked_add(word(reference)? as usize)?;
+    let end = start.checked_add(word(reference + 4)? as usize)?;
     // A reply that did not fit reports the length it needed.
     let (nul, text) = reply.get(start..end)?.split_last()?;
-    (*nul == 0 && text.starts_with(b"/"))
-        .then(|| PathBuf::from(std::ffi::OsString::from_vec(text.to_vec())))
+    (*nul == 0).then(|| Some((word(kind)?, text.to_vec())))?
 }
 
 fn resolve_mapping_root(root: &Path) -> PathBuf {
     let root = normalize_components(root);
     if root.is_absolute() {
+        // Most are directories that exist, and each crate resolves them several
+        // times over.
+        #[cfg(target_os = "macos")]
+        if let Ok(resolved) = canonical_directory(&root) {
+            return resolved;
+        }
         resolve_path_aliases(&root)
     } else {
         root
@@ -609,11 +703,11 @@ mod unix_tests {
         aliases.prime_subtree(&out, &build, &build);
         assert_eq!(aliases.files.borrow().get(&out), Some(&out));
         assert!(aliases.directories.borrow().is_empty());
-        // An artifact inside it needs only that directory listed.
+        // An artifact inside it needs no listing either.
         let artifact = out.join("libone.rmeta");
         std::fs::write(&artifact, "").unwrap();
         assert_eq!(resolve_path_aliases_with(&aliases, &artifact), artifact);
-        assert_eq!(aliases.directories.borrow().len(), 1);
+        assert!(aliases.directories.borrow().is_empty());
         // The parents were never proven to be anywhere else than here.
         let elsewhere = PathAliases::default();
         elsewhere.prime_subtree(&out, &build, &root.join("other"));
@@ -660,12 +754,17 @@ mod unix_tests {
                 format!("${{store}}/{name}")
             );
         }
-        // Only the immediate parent is listed, never its ancestors.
-        assert_eq!(aliases.directories.borrow().len(), 1);
-        assert_eq!(
-            aliases.directories.borrow()[&store].entries.len(),
-            MAX_DIRECTORY_ENTRIES
-        );
+        // Only the immediate parent is listed, never its ancestors, and on macOS
+        // not even that.
+        if cfg!(target_os = "macos") {
+            assert!(aliases.directories.borrow().is_empty());
+        } else {
+            assert_eq!(aliases.directories.borrow().len(), 1);
+            assert_eq!(
+                aliases.directories.borrow()[&store].entries.len(),
+                MAX_DIRECTORY_ENTRIES
+            );
+        }
         assert_eq!(
             normalize_resolved_mapped_path_with(&aliases, &store.join("link.h"), &root, &mappings)
                 .unwrap(),
@@ -681,6 +780,48 @@ mod unix_tests {
             .unwrap(),
             "${store}/missing/subdir/header.h"
         );
+    }
+
+    /// The single call answers as `realpath` does, for every kind of name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_name_in_a_resolved_parent_resolves_as_realpath_does() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let store = root.join("store");
+        std::fs::create_dir_all(store.join("nested")).unwrap();
+        for name in ["plain.rs", "two words.rs", "ünï.rs"] {
+            std::fs::write(store.join(name), "").unwrap();
+        }
+        std::fs::hard_link(store.join("plain.rs"), store.join("second.rs")).unwrap();
+        std::os::unix::fs::symlink("plain.rs", store.join("link.rs")).unwrap();
+        std::os::unix::fs::symlink("nowhere", store.join("dangling.rs")).unwrap();
+        std::os::unix::fs::symlink(&store, root.join("alias")).unwrap();
+
+        let aliases = PathAliases::default();
+        for parent in [&store, &root.join("alias")] {
+            for name in [
+                "plain.rs",
+                "two words.rs",
+                "ünï.rs",
+                "second.rs",
+                "link.rs",
+                "dangling.rs",
+                "nested",
+                "PLAIN.rs",
+                "missing.rs",
+            ] {
+                let path = parent.join(name);
+                assert_eq!(
+                    aliases.canonicalize(&path).ok(),
+                    std::fs::canonicalize(&path).ok(),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+        assert!(is_stored_as(&store.join("plain.rs"), "plain.rs".as_ref()));
+        assert!(!is_stored_as(&store.join("link.rs"), "link.rs".as_ref()));
     }
 
     #[test]

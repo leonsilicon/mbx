@@ -3455,7 +3455,10 @@ pub(crate) fn bypassed_library_incremental(
     // name and its `bin` crate type together, so a test, proc macro, or
     // `[[bin]]` that merely shares the name is still covered.
     let crate_name = session::crate_name_argument(arguments)?;
-    let root = std::fs::canonicalize(std::env::var_os(session::WORKSPACE_ROOT_ENV)?).ok()?;
+    let root = mbx_cache_core::canonical_directory(Path::new(&std::env::var_os(
+        session::WORKSPACE_ROOT_ENV,
+    )?))
+    .ok()?;
     let working_dir = std::env::current_dir().ok()?;
     let in_workspace = arguments.iter().any(|argument| {
         let path = Path::new(argument);
@@ -3929,7 +3932,7 @@ fn source_is_in_workspace(compilation: &Compilation<'_>) -> bool {
     } else {
         compilation.working_dir.join(source)
     };
-    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let root = mbx_cache_core::canonical_directory(&root).unwrap_or(root);
     let source = std::fs::canonicalize(&source).unwrap_or(source);
     source.starts_with(root)
 }
@@ -7190,7 +7193,7 @@ fn path_mappings_with_env(
             // physical target directory to share ld64's single OSO prefix.
             if let Some(output) = target_output
                 && !output.starts_with(&root)
-                && let Ok(physical) = std::fs::canonicalize(&root)
+                && let Ok(physical) = mbx_cache_core::canonical_directory(&root)
                 && output.starts_with(&physical)
             {
                 return physical;
@@ -8086,7 +8089,7 @@ fn state_workspace_root() -> Result<PathBuf> {
     let root = std::env::var_os(session::WORKSPACE_ROOT_ENV)
         .map(PathBuf::from)
         .ok_or_else(|| eyre::eyre!("no workspace root is known"))?;
-    Ok(std::fs::canonicalize(&root).unwrap_or(root))
+    Ok(mbx_cache_core::canonical_directory(&root).unwrap_or(root))
 }
 
 /// Pack the newest finished session of the unit at `unit`, and build the
