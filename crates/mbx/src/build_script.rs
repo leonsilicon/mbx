@@ -52,7 +52,10 @@ pub(crate) const ACTION_SCHEMA_VERSION: u8 = 6;
 /// refuses when it is newer than the one it knows.
 ///
 /// 4 also searches for the home directory, which keys then name by placeholder.
-const PORTABILITY_VERSION: u8 = 4;
+/// 5 leaves behind the link-time optimized objects that an older mbx compiled
+/// with an absolute source name. A machine keeps its own result of a key, so two
+/// that had each stored one never came to share the crates above it.
+const PORTABILITY_VERSION: u8 = 5;
 
 #[derive(Debug, Serialize)]
 struct Invocation<'a> {
