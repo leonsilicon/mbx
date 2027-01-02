@@ -85,6 +85,7 @@ mod host_cpu;
 mod incremental;
 #[cfg(windows)]
 mod job_usage;
+mod link_inputs;
 mod linker;
 mod managed_linker;
 mod materialize;

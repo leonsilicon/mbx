@@ -2022,6 +2022,7 @@ fn run_compiler_with(
     eligible: bool,
     mappings: &[PathMapping],
 ) -> std::io::Result<Output> {
+    crate::link_inputs::read_ahead(command.get_args(), command.get_current_dir());
     if !forward {
         let mut output = crate::supervision::output(command, eligible)?;
         if !mappings.is_empty() {

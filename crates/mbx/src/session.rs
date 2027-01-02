@@ -2667,6 +2667,7 @@ fn run_transparent_rustc(
         // compiler rather than become it.
         let compiler = crate::phase_timing::phase("compiler");
         let run = crate::scheduler::CompilerRun::start();
+        crate::link_inputs::read_ahead(described.iter().map(OsString::as_os_str), None);
         let waited = command.spawn().and_then(|mut child| {
             if let Some(action) = &mut action {
                 action.started();
