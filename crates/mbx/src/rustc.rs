@@ -4915,8 +4915,11 @@ fn publish_by_interface(
         .output_root
         .clone()
         .ok_or_else(|| eyre::eyre!("its result has no outputs"))?;
-    let directory: CacheDirectory =
-        read_canonical_blob(&find_blobs(&[root.clone()])?[0], &root, "output directory")?;
+    let directory: CacheDirectory = read_canonical_blob(
+        &find_blobs(std::slice::from_ref(&root))?[0],
+        &root,
+        "output directory",
+    )?;
     // Another checkout's result for the exact key may have been kept instead of
     // this one. A key may only ever name a result that read what it says.
     let digest_of = |extension: &str| {

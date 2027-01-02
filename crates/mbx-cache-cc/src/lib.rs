@@ -2506,6 +2506,18 @@ impl<'a> Parser<'a> {
             });
             return Ok(());
         }
+        // The compilers also take the file in the same argument, which is how
+        // aws-lc-sys forces its prefixed header into jitterentropy.
+        if let Some((flag, rest)) = ["-include", "-imacros"]
+            .iter()
+            .find_map(|flag| value.strip_prefix(flag).map(|rest| (*flag, rest)))
+        {
+            self.parsed.push(Argument::Path {
+                flag: flag.into(),
+                path: PathBuf::from(rest),
+            });
+            return Ok(());
+        }
         // `--include=<file>` is the long spelling of `-include <file>`; the
         // `cc` crate emits it for prefixed headers.
         if let Some(rest) = value.strip_prefix("--include=") {

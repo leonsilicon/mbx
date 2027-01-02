@@ -55,7 +55,8 @@ pub(crate) const ACTION_SCHEMA_VERSION: u8 = 6;
 /// 5 leaves behind the link-time optimized objects that an older mbx compiled
 /// with an absolute source name. A machine keeps its own result of a key, so two
 /// that had each stored one never came to share the crates above it.
-const PORTABILITY_VERSION: u8 = 5;
+/// 6 does the same for those compiled with an attached `-include`.
+const PORTABILITY_VERSION: u8 = 6;
 
 #[derive(Debug, Serialize)]
 struct Invocation<'a> {

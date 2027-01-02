@@ -1799,6 +1799,8 @@ fn a_prediction_from_a_future_schema_bypasses() {
 fn flags_real_sys_crates_pass_are_admitted() {
     let cases = [
         "--include=/registry/aws-lc-sys-0.44.0/generated-include/prefix.h",
+        "-include/registry/aws-lc-sys-0.48.0/generated-include/prefix.h",
+        "-imacros/registry/prefix.h",
         "-mno-omit-leaf-frame-pointer",
         "-fmerge-all-constants",
         "--param=ssp-buffer-size=4",
@@ -1955,6 +1957,7 @@ fn forced_includes_are_not_required_to_sit_beside_the_working_directory() {
         &["-Iinc", "-include", "prefix.h"][..],
         &["-Iinc", "-imacros", "prefix.h"][..],
         &["-Iinc", "--include=prefix.h"][..],
+        &["-Iinc", "-includeprefix.h"][..],
     ] {
         let mut values = flag.to_vec();
         values.extend(["-c", "-o", "out.o", "src/a.c"]);
