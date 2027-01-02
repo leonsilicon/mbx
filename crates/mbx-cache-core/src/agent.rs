@@ -4169,7 +4169,8 @@ impl CacheAgent {
         // probe reports: the toolchain rustup resolves, the SDK a linker
         // driver builds against, a `-fuse-ld` linker selection, the `-B`
         // directories it searches first, the search path it finds its linker
-        // on, the working directory when that search path reaches into it, and
+        // on, the working directory when that search path reaches into it, the
+        // files and the target of a linker for Android, and
         // the marks of questions that one compiler answers beside its version:
         // about the processor, and about how rustc links. Anything else would
         // let one key stand for two different compilers.
@@ -4179,6 +4180,7 @@ impl CacheAgent {
                 "COMPILER_PATH"
                     | "GCC_EXEC_PREFIX"
                     | "LIBRARY_PATH"
+                    | "MBX_ANDROID_LINKER"
                     | "MBX_DRIVER_PREFIXES"
                     | "MBX_FUSE_LD"
                     | "MBX_HOST_CPU"

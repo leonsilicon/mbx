@@ -3899,6 +3899,117 @@ fn linked_cdylib_uses_the_native_link_tier_on_linux() {
     );
 }
 
+#[cfg(unix)]
+fn android_library(ndk: &str, more: &[&str]) -> Vec<OsString> {
+    let linker = format!(
+        "--codegen=linker={ndk}/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android34-clang"
+    );
+    let mut arguments = args(&[
+        "--crate-name=widget",
+        "--crate-type=cdylib",
+        "--emit=dep-info,link",
+        "--out-dir=target/release/deps",
+        "--target=aarch64-linux-android",
+        &linker,
+        "--codegen=link-arg=-Wl,-soname,libwidget.so",
+        "--codegen=link-arg=-Wl,--no-undefined",
+        "--codegen=link-arg=-Wl,--pack-dyn-relocs=relr",
+        "--codegen=link-arg=-Wl,--build-id=sha1",
+        "--codegen=link-arg=-Wl,-z,max-page-size=16384",
+        "src/lib.rs",
+    ]);
+    arguments.extend(args(more));
+    arguments
+}
+
+/// An Android NDK holds all that its links read, so a library linked by one
+/// has a key wherever the NDK is, as long as its contents are in there.
+#[cfg(unix)]
+#[test]
+fn an_android_library_is_keyed_without_the_folder_of_its_ndk() {
+    let identity = |contents: &str| LinkerIdentity {
+        driver: "aarch64-linux-android34-clang".into(),
+        driver_version: "Android NDK".into(),
+        linker_version: contents.into(),
+        crt_objects: BTreeMap::new(),
+        sdk: None,
+        deployment_target: None,
+    };
+    let key = |ndk: &str, contents: &str| {
+        let invocation =
+            RustcInvocation::parse_with(&android_library(ndk, &[]), native_links()).unwrap();
+        assert!(invocation.links_natively());
+        let (compiler, target) = invocation.android_linker().unwrap();
+        assert!(compiler.starts_with(ndk));
+        assert_eq!(target, "aarch64-linux-android");
+        assert_eq!(
+            invocation.outputs(&workspace()).unwrap().files,
+            [workspace().join("target/release/deps/libwidget.so")]
+        );
+        let context = context(&[("src/lib.rs", "source")]);
+        assert!(
+            invocation.action(context.clone()).is_err(),
+            "a link without an identity has no key"
+        );
+        invocation
+            .action_linked_by(context, Some(identity(contents)))
+            .unwrap()
+            .digest
+    };
+    assert_eq!(key("/Users/one/ndk/28", "a"), key("/Users/two/ndk/28", "a"));
+    assert_ne!(key("/Users/one/ndk/28", "a"), key("/Users/one/ndk/28", "b"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_android_library_with_anything_else_in_its_link_is_not_stored() {
+    let parse = |ndk: &str, more: &[&str]| {
+        RustcInvocation::parse_with(&android_library(ndk, more), native_links())
+    };
+    assert!(parse("/ndk", &[]).is_ok());
+    for more in [
+        "--codegen=link-arg=-Wl,--version-script=/home/map",
+        "--codegen=link-arg=-Wl,-soname,../libwidget.so",
+        "--codegen=link-arg=-Wl,-z,max-page-size=16384,-T,script",
+        "--codegen=link-arg=-fuse-ld=mold",
+        "--codegen=link-arg=-B/opt/linkers",
+        "--codegen=link-arg=-L/opt/libraries",
+        "--codegen=link-args=-Wl,--no-undefined",
+        "--codegen=linker-flavor=ld.lld",
+        "--codegen=linker=aarch64-linux-android34-clang",
+        "--codegen=linker=/opt/bin/ld.lld",
+        "--codegen=split-debuginfo=unpacked",
+        "--codegen=rpath",
+        "-lfoo",
+    ] {
+        assert!(parse("/ndk", &[more]).is_err(), "{more}");
+    }
+    for (from, to) in [
+        (
+            "--target=aarch64-linux-android",
+            "--target=aarch64-unknown-linux-gnu",
+        ),
+        ("--crate-type=cdylib", "--crate-type=bin"),
+        ("--crate-type=cdylib", "--crate-type=cdylib,rlib"),
+    ] {
+        let arguments = android_library("/ndk", &[])
+            .into_iter()
+            .map(|argument| {
+                if argument == from {
+                    to.into()
+                } else {
+                    argument
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            RustcInvocation::parse_with(&arguments, native_links()).is_err(),
+            "{to}"
+        );
+    }
+    assert!(RustcInvocation::parse(&android_library("/ndk", &[])).is_err());
+}
+
 #[test]
 fn proc_macro_prefer_dynamic_is_pinned_by_the_compiler_identity() {
     let invocation = RustcInvocation::parse_with(

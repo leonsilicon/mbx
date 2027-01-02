@@ -8229,6 +8229,7 @@ async fn identity_keys_admit_only_names_that_select_the_answer() {
         "COMPILER_PATH",
         "GCC_EXEC_PREFIX",
         "LIBRARY_PATH",
+        "MBX_ANDROID_LINKER",
         "MBX_DRIVER_PREFIXES",
         "MBX_FUSE_LD",
         "MBX_HOST_CPU",

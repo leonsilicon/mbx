@@ -5184,7 +5184,10 @@ fn base_action_context(
     // A macOS link stores the objects its debug map names beside the program.
     // A result stored without them must not answer for one stored with them.
     // No variable a crate reads has `=` in its name, so this cannot collide.
-    if cfg!(target_os = "macos") && invocation.links_natively() {
+    if cfg!(target_os = "macos")
+        && invocation.links_natively()
+        && invocation.android_linker().is_none()
+    {
         environment.insert("mbx=debug-map-objects".into(), Some("1".into()));
     }
     let unrecorded = unrecorded_inputs(rustc, working_dir, invocation)?;
@@ -5404,6 +5407,15 @@ fn linker_for(
     if !invocation.links_natively() {
         return Ok((None, None));
     }
+    if let Some((compiler, target)) = invocation.android_linker() {
+        let (identity, state) =
+            crate::linker::android::identity_for(compiler, target).map_err(|error| {
+                BypassReason::UnportableNativeLink(format!(
+                    "the linker could not be identified: {error:#}"
+                ))
+            })?;
+        return Ok((Some(identity), Some(state)));
+    }
     let identity = driver_link_mode(invocation, rustc).and_then(|mode| {
         crate::linker::identity_for(
             invocation.linker_override(),
@@ -5431,7 +5443,10 @@ fn linker_for(
 /// A rustc that does not say how it links is an error, which refuses the link:
 /// a guess would describe the wrong one on some hosts.
 fn driver_link_mode(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<Vec<String>>> {
-    if !cfg!(target_os = "linux") || !invocation.links_natively() || invocation.fuse_ld().is_some()
+    if !cfg!(target_os = "linux")
+        || !invocation.links_natively()
+        || invocation.fuse_ld().is_some()
+        || invocation.android_linker().is_some()
     {
         return Ok(None);
     }
@@ -5560,7 +5575,9 @@ fn parse_host_link(specification: &[u8]) -> Result<HostLink> {
 /// replaced in between leaves an output that the key does not describe, even
 /// if it was put back.
 fn verify_driver_link(compilation: &Compilation<'_>, state: Option<&str>) -> Result<()> {
-    if driver_link_mode(compilation.invocation, compilation.rustc)?.is_none() {
+    if compilation.invocation.android_linker().is_none()
+        && driver_link_mode(compilation.invocation, compilation.rustc)?.is_none()
+    {
         return Ok(());
     }
     let (linker, now) = linker_for(compilation.invocation, compilation.rustc)?;

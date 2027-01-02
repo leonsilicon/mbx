@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+pub(crate) mod android;
+
 /// Environment that selects what the probes below report.
 ///
 /// The search paths are here because they decide which `ld` a driver names,

@@ -512,6 +512,11 @@ enum LinkOutput {
     /// where a Mach-O dylib records its output path as its install name and
     /// a Windows DLL leaves an import library and export file next to it.
     NativeSharedLibrary,
+    /// A `cdylib` for Android, linked by the compiler of an NDK. Everything
+    /// that link reads besides its own inputs lies in the NDK's toolchain
+    /// folder, so its contents can be hashed, unlike those of other cross
+    /// toolchains. Like any ELF shared object it names no path of its own.
+    AndroidSharedLibrary,
 }
 
 /// What the caller is prepared to model beyond the default tier.
@@ -623,7 +628,17 @@ impl RustcInvocation {
             LinkOutput::NativeExecutable
                 | LinkOutput::NativeProcMacro
                 | LinkOutput::NativeSharedLibrary
+                | LinkOutput::AndroidSharedLibrary
         )
+    }
+
+    /// What links this library for Android, and the target it links for. Its
+    /// [`LinkerIdentity`] has to describe all that the link reads besides the
+    /// inputs of this compilation: the key says nothing else about the linker.
+    pub fn android_linker(&self) -> Option<(&Path, &str)> {
+        (self.link_output == LinkOutput::AndroidSharedLibrary)
+            .then(|| self.linker_override().zip(self.target()))
+            .flatten()
     }
 
     /// Stable Mach-O identity for a cached macOS proc macro. The compiler loads
@@ -1139,6 +1154,7 @@ impl RustcInvocation {
                         std::env::consts::DLL_PREFIX,
                         std::env::consts::DLL_SUFFIX.trim_start_matches('.'),
                     ),
+                    LinkOutput::AndroidSharedLibrary => ("lib", "so"),
                 },
                 "metadata" => ("lib", "rmeta"),
                 _ => continue,
@@ -2883,6 +2899,9 @@ impl<'a> Parser<'a> {
             } else {
                 LinkOutput::NativeExecutable
             }
+        } else if self.options.cache_native_links && self.links_an_android_library() {
+            self.check_native_link_is_portable()?;
+            LinkOutput::AndroidSharedLibrary
         } else if self.test {
             return Err(BypassReason::UnsupportedCrateType("test".into()));
         } else {
@@ -2974,6 +2993,7 @@ impl<'a> Parser<'a> {
         }) && !matches!(
             link_output,
             LinkOutput::Library
+                | LinkOutput::AndroidSharedLibrary
                 | LinkOutput::NativeExecutable
                 | LinkOutput::NativeProcMacro
                 | LinkOutput::NativeSharedLibrary
@@ -3123,6 +3143,7 @@ impl Parser<'_> {
                 && !(name == "link-arg"
                     && (elf_keyword_is_modeled(link_output, value)
                         || linker_thread_count_is_modeled(link_output, value)
+                        || android_option_is_modeled(link_output, value)
                         || no_deduplicate_is_modeled(link_output, value)
                         || driver_prefix_is_modeled(link_output, value)))
                 && !msvc_options_are_modeled(
@@ -3186,6 +3207,29 @@ impl Parser<'_> {
                 || matches!(self.crate_types.as_slice(), [kind] if matches!(kind.as_str(), "bin" | "proc-macro"))
                 || (cfg!(target_os = "linux")
                     && matches!(self.crate_types.as_slice(), [kind] if kind == "cdylib")))
+    }
+
+    /// Whether this links only a `cdylib` for Android, with a clang that has a
+    /// place of its own. Whether that is one an identity can describe is for
+    /// the caller to find out, which has to read files for it.
+    fn links_an_android_library(&self) -> bool {
+        let Some(target) = self.target.as_deref() else {
+            return false;
+        };
+        cfg!(unix)
+            && !self.test
+            && target.ends_with("-linux-android")
+            && matches!(self.crate_types.as_slice(), [kind] if kind == "cdylib")
+            && self.emits.iter().any(|emit| emit.kind == "link")
+            && self
+                .parsed
+                .iter()
+                .rev()
+                .find_map(|argument| match argument {
+                    Argument::Plain(value) => value.strip_prefix("--codegen=linker="),
+                    _ => None,
+                })
+                .is_some_and(|linker| Path::new(linker).is_absolute() && linker.ends_with("-clang"))
     }
 
     // Cargo's trim-paths=all rewrites DW_AT_GNU_dwo_name into /cargo/build-dir.
@@ -3254,6 +3298,7 @@ impl Parser<'_> {
                 // `-oso_prefix` that makes the debug map portable covers it.
                 "split-debuginfo" => match value {
                     Some("off") => false,
+                    Some("unpacked") if self.target.is_some() => true,
                     Some("unpacked") if cfg!(target_os = "linux") => !self.remapped_test_dwarf(),
                     Some("unpacked") if cfg!(target_os = "macos") => {
                         !self.oso_prefix_covers_outputs()
@@ -3268,7 +3313,7 @@ impl Parser<'_> {
                 // shares, which is the same leniency a Linux link already
                 // gets for the paths rustc itself embeds; what remains
                 // (object timestamps) only shows up under verification.
-                "debuginfo" if cfg!(target_os = "macos") => {
+                "debuginfo" if cfg!(target_os = "macos") && self.target.is_none() => {
                     !matches!(value, Some("0" | "none")) && !self.oso_prefix_covers_outputs()
                 }
                 // An rpath and a dynamically linked native program embed this
@@ -3401,6 +3446,31 @@ fn elf_keyword_is_modeled(link_output: LinkOutput, value: &str) -> bool {
                     | "relro"
             )
         })
+}
+
+/// Whether this option of a link for Android is described by its text: it
+/// names no file, and each is one that the NDK's LLD has. Any other refuses
+/// the link.
+fn android_option_is_modeled(link_output: LinkOutput, value: &str) -> bool {
+    link_output == LinkOutput::AndroidSharedLibrary
+        && (matches!(
+            value,
+            "-Wl,--no-undefined"
+                | "-Wl,--build-id=sha1"
+                | "-Wl,--pack-dyn-relocs=relr"
+                | "-Wl,--gc-sections"
+                | "-Wl,--icf=all"
+                | "-Wl,-z,defs"
+                | "-Wl,-z,now"
+                | "-Wl,-z,relro"
+                | "-Wl,-z,noexecstack"
+        ) || value
+            .strip_prefix("-Wl,-soname,")
+            .is_some_and(safe_install_name)
+            || ["-Wl,-z,max-page-size=", "-Wl,-z,common-page-size="]
+                .iter()
+                .filter_map(|option| value.strip_prefix(option))
+                .any(|size| !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit())))
 }
 
 /// Whether this is `-Wl,--threads=N` on a native Linux link.
@@ -3801,13 +3871,17 @@ impl<'a> ActionBuilder<'a> {
         // Cargo passes a configured linker to every crate, and as an absolute
         // path for a cross toolchain below the home folder. An rlib never
         // reaches it, so the path would only keep machines from sharing one.
-        let links_nothing = self.invocation.link_output == LinkOutput::Library;
+        // For Android the identity of the linker stands for its path.
+        let is_described = matches!(
+            self.invocation.link_output,
+            LinkOutput::Library | LinkOutput::AndroidSharedLibrary
+        );
         let mut arguments = self
             .invocation
             .arguments
             .iter()
             .filter(|argument| {
-                !(links_nothing
+                !(is_described
                     && matches!(argument, Argument::Plain(value) if value.starts_with("--codegen=linker=")))
             })
             .map(|argument| self.normalize_argument(argument))

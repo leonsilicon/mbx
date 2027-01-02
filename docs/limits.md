@@ -292,6 +292,35 @@ A host `cdylib` is cached the same way on Linux. On macOS a `cdylib` records
 its own output path as its install name, and on Windows it leaves an import
 library beside the DLL, so it bypasses on both.
 
+### Android libraries
+
+On Linux and macOS, mbx also caches a `cdylib` for a `*-linux-android` target
+that the compiler of an Android NDK links
+(`toolchains/llvm/prebuilt/<host>/bin/<target><api>-clang`). All that such a
+link reads besides its own inputs is in that toolchain folder, so the key
+identifies the contents of its compiler, LLD, compiler runtime and system
+libraries, and not where the NDK is.
+
+A linker of your own, such as a script that starts that compiler with another
+LLD, is cached if it describes itself in `<linker>.mbx.json`:
+
+```json
+{
+  "compiler": "/opt/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang",
+  "text": "exec ${compiler} -fuse-ld=lld -B${lld folder} \"$@\"",
+  "files": { "lld": "/opt/lld/ld.lld" }
+}
+```
+
+`text` has to say all that the linker does, and `files` has to name every other
+file that decides the result. Both enter the key, the files by their contents.
+mbx cannot check that nothing is missing: an incomplete description can restore
+a library that the linker would not make.
+
+Such a link bypasses when it has a linker argument that mbx does not know,
+`-l`, a `.cfg` file beside the NDK's clang, or a variable such as
+`COMPILER_PATH` or `LLD_VERSION` that redirects clang or LLD.
+
 A workspace library with a `staticlib`, a `dylib`, or several crate types
 including `staticlib`, `cdylib`, or `dylib` (such as Tauri's
 `["staticlib", "cdylib", "rlib"]`) is never cached. mbx

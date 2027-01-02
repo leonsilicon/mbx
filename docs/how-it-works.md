@@ -373,6 +373,8 @@ way. mbx caches a native link only when it can describe the linker:
 - host binaries, tests, and proc macros on Linux, macOS, and Windows, and host
   `cdylib`s on Linux, with the resolved linker, startup objects, C runtime,
   and SDK in the key
+- `cdylib`s for Android that an NDK's compiler links, on Linux and macOS, with
+  the contents of the NDK's toolchain in the key
 - a fixed allowlist of built-in WebAssembly targets whose default linker and
   system inputs ship with rustc
 

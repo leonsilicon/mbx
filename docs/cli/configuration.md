@@ -99,7 +99,7 @@ Managed targets (`target.root`) and compiler shims (`shims_dir`) live inside it 
 
 Cache natively linked test binaries, executables, and proc macros.
 
-On Linux, `cdylib`s are cached too. Only links for the host qualify: a binary, test, or `cdylib` built with an explicit `--target`, including one set by `build.target`, still links normally even when it names the host triple. The built-in WebAssembly targets are cached regardless of this setting. On macOS this also passes ld64 `-oso_prefix` so a debug-info link's debug map stops naming this checkout, which is what lets the link cache. Supported on Linux, macOS, and Windows; a link mbx cannot describe exactly still links normally.
+On Linux, `cdylib`s are cached too. Only links for the host qualify: a binary, test, or `cdylib` built with an explicit `--target`, including one set by `build.target`, still links normally even when it names the host triple. The exception is a `cdylib` for Android that an NDK's compiler links, on Linux and macOS. The built-in WebAssembly targets are cached regardless of this setting. On macOS this also passes ld64 `-oso_prefix` so a debug-info link's debug map stops naming this checkout, which is what lets the link cache. Supported on Linux, macOS, and Windows; a link mbx cannot describe exactly still links normally.
 
 ### `cc`
 
