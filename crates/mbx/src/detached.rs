@@ -8,6 +8,38 @@
 use std::fs::File;
 use std::process::Command;
 
+/// Let the disk work of other processes go before this one's, for the rest of
+/// its life.
+///
+/// A sweep reads millions of small files. On a slow disk the builds beside it
+/// waited for those, and a processor priority does not change that. Only macOS
+/// has such a policy for a process that asks for no privileges. Utility and not
+/// throttled: a disk that is never idle would otherwise never be swept.
+#[cfg(target_os = "macos")]
+pub(crate) fn yield_disk() {
+    // From <sys/resource.h>, which the libc crate does not cover here.
+    const IOPOL_TYPE_DISK: libc::c_int = 0;
+    const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
+    const IOPOL_UTILITY: libc::c_int = 4;
+    unsafe extern "C" {
+        fn setiopolicy_np(
+            kind: libc::c_int,
+            scope: libc::c_int,
+            policy: libc::c_int,
+        ) -> libc::c_int;
+    }
+    // SAFETY: the call takes three integers and changes only this process.
+    if unsafe { setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY) } != 0 {
+        log::debug!(
+            "the disk policy could not be lowered: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn yield_disk() {}
+
 /// Start `command` in the background with `stderr`, or nothing, as its error
 /// output. Its other standard streams are empty.
 ///

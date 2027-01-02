@@ -361,6 +361,7 @@ pub fn run() -> Result<ExitCode> {
             {
                 eyre::bail!("--automatic runs the configured sweep and takes no other option");
             }
+            crate::detached::yield_disk();
             gc::run_automatic(&config, &settings.retention).map(|()| ExitCode::SUCCESS)
         }
         Commands::Gc(args) => gc::run(

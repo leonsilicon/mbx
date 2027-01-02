@@ -2261,7 +2261,14 @@ pub fn verify(store: &Path) -> Result<VerifyOutcome> {
         };
         outcome.checked_action_results += 1;
         if !matches!(action_cache.find(&digest), Ok(Some(_)))
-            || action_result_is_dangling(&cas, &entry.path, &virtually_removed, true, &mut trees)?
+            || action_result_is_dangling(
+                &cas,
+                &entry.path,
+                &ListedObjects::default(),
+                &virtually_removed,
+                true,
+                &mut trees,
+            )?
         {
             outcome.problems.push(entry.path);
         }
@@ -2627,8 +2634,52 @@ enum PendingExports {
 #[cfg(test)]
 type DanglingReadHook = Box<dyn FnMut(&Path)>;
 
+/// The objects that a sweep found when it listed the store.
+///
+/// A store holds millions of objects, which several results share, and asking
+/// the disk about each one again took most of a sweep. Only a hash of each path
+/// is kept: two of a few million sharing one would keep a dangling result until
+/// it misses, which is what a result costs that dangles between two sweeps.
+#[derive(Default)]
+struct ListedObjects {
+    hasher: std::hash::RandomState,
+    paths: HashSet<u64>,
+}
+
+impl ListedObjects {
+    fn new<'a>(paths: impl Iterator<Item = &'a Path>) -> Self {
+        let mut listed = Self::default();
+        for path in paths {
+            listed.paths.insert(listed.hash(path));
+        }
+        listed
+    }
+
+    fn hash(&self, path: &Path) -> u64 {
+        std::hash::BuildHasher::hash_one(&self.hasher, path)
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.paths.remove(&self.hash(path));
+    }
+
+    /// Whether the store lacks `path`. One that wasn't listed may have been
+    /// stored since, so that is looked up.
+    fn lacks(&self, path: &Path) -> bool {
+        if self.paths.contains(&self.hash(path)) {
+            return false;
+        }
+        #[cfg(test)]
+        OBJECT_LOOKUPS.with(|count| count.set(count.get() + 1));
+        // A path that cannot be inspected is not known to be gone.
+        matches!(path.try_exists(), Ok(false))
+    }
+}
+
 #[cfg(test)]
 thread_local! {
+    /// How often a dangling check asked the disk about an object.
+    static OBJECT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ACTION_RECORD_CLAIMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Runs after collection finds a record dangling and before it claims it.
     static AFTER_DANGLING_READ: std::cell::RefCell<Option<DanglingReadHook>> =
@@ -2740,6 +2791,7 @@ fn collect(
     let mut results = walk_files(&store.join(ACTION_RESULTS_DIR))?;
     objects.retain(|entry| !already_removed.contains(&entry.path));
     results.retain(|entry| !already_removed.contains(&entry.path));
+    let mut listed = ListedObjects::new(objects.iter().map(|entry| entry.path.as_path()));
     let mut live_bytes = objects
         .iter()
         .chain(results.iter())
@@ -2859,7 +2911,11 @@ fn collect(
                 virtually_removed.insert(path.to_path_buf());
                 Ok(Removal::Removed)
             } else {
-                remove(path)
+                let removal = remove(path)?;
+                if !matches!(removal, Removal::Blocked) {
+                    listed.remove(path);
+                }
+                Ok(removal)
             }
         })?;
         live_bytes = evicted.remaining_bytes;
@@ -2887,6 +2943,7 @@ fn collect(
         match action_result_is_dangling(
             &cas,
             &entry.path,
+            &listed,
             &virtually_removed,
             walk_trees,
             &mut trees,
@@ -2937,6 +2994,7 @@ fn collect(
                         if !action_result_bytes_are_dangling(
                             &cas,
                             &bytes,
+                            &listed,
                             &virtually_removed,
                             walk_trees,
                             &mut HashMap::new(),
@@ -4226,6 +4284,7 @@ fn evict_objects(
 fn action_result_is_dangling(
     cas: &LocalCas,
     path: &Path,
+    listed: &ListedObjects,
     virtually_removed: &HashSet<PathBuf>,
     walk_tree: bool,
     trees: &mut HashMap<CacheDigest, bool>,
@@ -4237,7 +4296,7 @@ fn action_result_is_dangling(
             return Err(error).wrap_err_with(|| format!("failed to read {}", path.display()));
         }
     };
-    action_result_bytes_are_dangling(cas, &bytes, virtually_removed, walk_tree, trees)
+    action_result_bytes_are_dangling(cas, &bytes, listed, virtually_removed, walk_tree, trees)
 }
 
 /// Whether an I/O error means another process holds the file.
@@ -4254,6 +4313,7 @@ fn held_by_another_process(error: &std::io::Error) -> bool {
 fn action_result_bytes_are_dangling(
     cas: &LocalCas,
     bytes: &[u8],
+    listed: &ListedObjects,
     virtually_removed: &HashSet<PathBuf>,
     walk_tree: bool,
     trees: &mut HashMap<CacheDigest, bool>,
@@ -4263,8 +4323,7 @@ fn action_result_bytes_are_dangling(
         return Ok(false);
     };
     let missing = |digest: &CacheDigest| match cas.path_for(digest) {
-        // A path that cannot be inspected is not known to be gone.
-        Ok(path) => virtually_removed.contains(&path) || matches!(path.try_exists(), Ok(false)),
+        Ok(path) => virtually_removed.contains(&path) || listed.lacks(&path),
         // A digest the CAS cannot even address is not one it can hold.
         Err(_) => true,
     };

@@ -2738,6 +2738,37 @@ fn keeps_an_action_result_whose_blob_is_present_but_corrupt() {
 }
 
 #[test]
+fn a_sweep_asks_the_disk_only_about_objects_that_it_did_not_list() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let cache = LocalActionCache::new(store);
+    let shared = store_object(store, b"shared metadata");
+    let mut actions = Vec::new();
+    for name in [b"one", b"two"] {
+        let action = store_object(store, name);
+        cache
+            .store(&RemoteActionResult {
+                version: 1,
+                action: action.clone(),
+                metadata: Some(shared.clone()),
+                output_root: None,
+            })
+            .unwrap();
+        actions.push(action);
+    }
+    OBJECT_LOOKUPS.with(|count| count.set(0));
+    assert_eq!(gc(store, u64::MAX).unwrap().removed_action_results, 0);
+    OBJECT_LOOKUPS.with(|count| assert_eq!(count.get(), 0));
+
+    // Something else took an object away before the sweep listed the store.
+    std::fs::remove_file(LocalCas::new(store).path_for(&actions[0]).unwrap()).unwrap();
+    assert_eq!(gc(store, u64::MAX).unwrap().removed_action_results, 1);
+    // Once to find the result, and once more before it is removed.
+    OBJECT_LOOKUPS.with(|count| assert_eq!(count.get(), 2));
+    assert!(cache.find(&actions[1]).unwrap().is_some());
+}
+
+#[test]
 fn drops_action_results_left_without_their_objects() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path();
