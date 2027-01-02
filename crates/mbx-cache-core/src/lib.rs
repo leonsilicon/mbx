@@ -86,9 +86,9 @@ pub use mbx_cache_protocol::{
     CapabilityFeatures, CapabilityLimits, CapabilityProtocol, CcMetadata, DIGEST_LIST_MEDIA_TYPE,
     DIRECTORY_MEDIA_TYPE, Digest as CacheDigest, DigestAlgorithm, Directory as CacheDirectory,
     DirectoryNode as CacheDirectoryNode, FileNode as CacheFileNode, MAX_ACTION_PREDICTION_PAYLOAD,
-    MAX_ACTION_PROMISE_CLAIM_BYTES, NAMESPACE_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION,
-    RustcMetadata, SymlinkNode as CacheSymlinkNode, TASK_ACTION_MANIFEST_MEDIA_TYPE,
-    TaskActionManifest,
+    MAX_ACTION_PROMISE_CLAIM_BYTES, MAX_RECENT_ACTIONS, NAMESPACE_HEADER, PROTOCOL_HEADER,
+    PROTOCOL_VERSION, RecentAction, RecentActions, RustcMetadata, SymlinkNode as CacheSymlinkNode,
+    TASK_ACTION_MANIFEST_MEDIA_TYPE, TaskActionManifest,
 };
 pub use path_mapping::{
     PathAliases, PathMapping, PathNormalizationError, canonical_directory, normalize_mapped_path,
@@ -603,6 +603,14 @@ impl RemoteCacheClient {
     ) -> Result<Option<ActionPrediction>> {
         match &self.backend {
             Backend::Http(client) => client.get_action_prediction(invocation).await,
+            Backend::S3(_) | Backend::Oci(_) => Ok(None),
+        }
+    }
+
+    /// What the service got in the last `seconds`. `None` means that it doesn't say.
+    pub async fn get_recent_actions(&self, seconds: u64) -> Result<Option<RecentActions>> {
+        match &self.backend {
+            Backend::Http(client) => client.get_recent_actions(seconds).await,
             Backend::S3(_) | Backend::Oci(_) => Ok(None),
         }
     }

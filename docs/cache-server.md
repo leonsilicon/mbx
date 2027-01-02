@@ -14,7 +14,9 @@ reference implementation.
 If one machine compiles everything that the others need, it can serve its own
 store instead: `mbx cache serve --listen <address>`. That is read-only, needs no
 database and no second copy of anything, and has no authentication, so listen
-on a private network only. The others set `remote.url` to it.
+on a private network only. The others set `remote.url` to it. One that
+waits for that machine to finish can already download what is done with
+`mbx cache fetch-recent --seconds <seconds>`.
 
 ## Run it
 

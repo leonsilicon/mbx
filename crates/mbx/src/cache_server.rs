@@ -12,6 +12,9 @@
 //! needs. Instead it asks for the prediction of each unit that it is about to
 //! compile, and gets the newest, from a build that is still running if need be.
 //!
+//! A machine that waits for this one's build can ask which results are new, and
+//! download them while the build runs.
+//!
 //! Objects are not verified before they are sent, because every client checks
 //! what it receives against its digest. An object that was collected between
 //! a client's requests is a miss like any other.
@@ -37,7 +40,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 
 /// Digests that one request may name. The client asks for no more than this.
@@ -303,7 +306,7 @@ impl Server {
             }
         };
         let answered = tokio::task::spawn_blocking(move || match asked {
-            None => self.get(&path, compressed),
+            None => self.get(&path, parts.uri.query(), compressed),
             Some(body) => self.post(&path, &body, compressed),
         })
         .await;
@@ -317,12 +320,34 @@ impl Server {
         }
     }
 
-    fn get(&self, path: &str, compressed: bool) -> Result<Response<ServedBody>> {
+    fn get(
+        &self,
+        path: &str,
+        query: Option<&str>,
+        compressed: bool,
+    ) -> Result<Response<ServedBody>> {
         if path == "capabilities" {
             return Ok(respond(
                 StatusCode::OK,
                 "application/json",
                 serde_json::to_vec(&capabilities())?,
+            ));
+        }
+        if path == "recent-actions" {
+            // An age, because the clocks of two machines differ.
+            let Some(since) = query
+                .and_then(|query| query.strip_prefix("seconds="))
+                .and_then(|seconds| seconds.parse().ok())
+                .and_then(|seconds| SystemTime::now().checked_sub(Duration::from_secs(seconds)))
+            else {
+                return Ok(plain(StatusCode::BAD_REQUEST, "say how many seconds"));
+            };
+            let bytes = serde_json::to_vec(&self.predictions.recent(since))?;
+            return Ok(stream(
+                "application/json",
+                Some(bytes.len() as u64),
+                compressed && bytes.len() as u64 >= MIN_COMPRESSED_BYTES,
+                move |to| to.write_all(&bytes),
             ));
         }
         let missing = || plain(StatusCode::NOT_FOUND, "not in this cache");

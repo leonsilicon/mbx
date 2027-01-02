@@ -14,6 +14,7 @@ Three subcommands change files. `export` writes a cache export. `import` adds on
 
 - [`mbx cache dir [--json]`](/cli/cache/dir.md)
 - [`mbx cache export [--group <GROUP>] [--format <FORMAT>] <ARCHIVE>`](/cli/cache/export.md)
+- [`mbx cache fetch-recent <--seconds <SECONDS>>`](/cli/cache/fetch-recent.md)
 - [`mbx cache import <ARCHIVE>`](/cli/cache/import.md)
 - [`mbx cache largest [--limit <LIMIT>]`](/cli/cache/largest.md)
 - [`mbx cache projects`](/cli/cache/projects.md)

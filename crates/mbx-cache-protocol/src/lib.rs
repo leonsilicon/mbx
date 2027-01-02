@@ -368,6 +368,27 @@ pub struct ActionPrediction {
     pub payload: String,
 }
 
+/// One result that a service got lately: an [`ActionPrediction`] without its payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentAction {
+    /// Invocation that the result is for.
+    pub invocation: Digest,
+    /// Action whose result the service has.
+    pub action: Digest,
+    /// Adapter that produced the result.
+    pub adapter: String,
+}
+
+/// What a service got lately, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentActions {
+    /// The newest results, no more than [`MAX_RECENT_ACTIONS`].
+    pub actions: Vec<RecentAction>,
+}
+
+/// The most results that one [`RecentActions`] names.
+pub const MAX_RECENT_ACTIONS: usize = 2 * 1024;
+
 /// Request to join or claim one invocation-wide compilation promise.
 ///
 /// The invocation digest lives in the endpoint URL. The adapter remains in

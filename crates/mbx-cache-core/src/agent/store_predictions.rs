@@ -3,7 +3,7 @@
 use super::borrowed::Lenders;
 use super::published::PublishedPredictions;
 use super::{BORROWED_MANIFESTS, newest_task_identities, task_manifest_dir};
-use crate::{ActionPrediction, CacheDigest};
+use crate::{ActionPrediction, CacheDigest, MAX_RECENT_ACTIONS, RecentAction, RecentActions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -34,6 +34,22 @@ impl StorePredictions {
         self.published
             .find(invocation)
             .or_else(|| self.lenders()?.find(invocation))
+    }
+
+    /// What builds published since `since`, newest first, running ones included.
+    pub fn recent(&self, since: SystemTime) -> RecentActions {
+        RecentActions {
+            actions: self
+                .published
+                .published_since(since, MAX_RECENT_ACTIONS)
+                .into_iter()
+                .map(|prediction| RecentAction {
+                    invocation: prediction.invocation,
+                    action: prediction.action,
+                    adapter: prediction.adapter,
+                })
+                .collect(),
+        }
     }
 
     fn lenders(&self) -> Option<Arc<Lenders>> {

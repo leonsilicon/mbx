@@ -15,6 +15,7 @@ use log::debug;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Where a store keeps the predictions that builds publish one by one.
 pub fn published_prediction_dir(store: &Path) -> PathBuf {
@@ -80,6 +81,37 @@ impl PublishedPredictions {
         }
     }
 
+    /// The predictions published since `since`, newest first, at most `limit`.
+    ///
+    /// Publishing renames a file into its shard, so a shard that is older than
+    /// `since` has nothing newer, and its files are not looked at.
+    pub(super) fn published_since(&self, since: SystemTime, limit: usize) -> Vec<ActionPrediction> {
+        let newer = |path: &Path| {
+            fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .filter(|modified| *modified >= since)
+        };
+        let entries = |path: &Path| fs::read_dir(path).into_iter().flatten().flatten();
+        let mut found = entries(&self.directory)
+            .filter(|shard| newer(&shard.path()).is_some())
+            .flat_map(|shard| entries(&shard.path()))
+            .filter_map(|file| Some((newer(&file.path())?, file.path())))
+            .collect::<Vec<_>>();
+        found.sort_by(|left, right| right.cmp(left));
+        found
+            .into_iter()
+            .filter_map(|(_, path)| {
+                let prediction: ActionPrediction =
+                    serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+                // Not a temporary file that is still being written.
+                let named = path.file_name()? == prediction.invocation.hash.as_str();
+                (named && prediction.validate().is_ok()).then_some(prediction)
+            })
+            .take(limit)
+            .collect()
+    }
+
     fn decode(bytes: &[u8], invocation: &CacheDigest) -> Result<ActionPrediction> {
         let prediction: ActionPrediction = serde_json::from_slice(bytes)?;
         prediction.validate()?;
@@ -131,6 +163,28 @@ mod tests {
         assert_eq!(published.find(&first.invocation), Some(second));
         // The temporary file became the prediction, and nothing else is left.
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn what_was_published_lately_comes_newest_first() {
+        let store = tempfile::tempdir().unwrap();
+        let published = PublishedPredictions::new(store.path());
+        let start = SystemTime::now() - std::time::Duration::from_secs(1000);
+        assert_eq!(published.published_since(start, 9), []);
+        let units = ["first", "second", "third"].map(|name| prediction(name, name));
+        for (index, unit) in units.iter().enumerate() {
+            published.write(unit).unwrap();
+            let path = published_prediction_path(store.path(), &unit.invocation).unwrap();
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(start + std::time::Duration::from_secs(100 * index as u64))
+                .unwrap();
+            fs::write(path.with_extension("tmp"), b"{").unwrap();
+        }
+        let [_, second, third] = units;
+        let since = start + std::time::Duration::from_secs(50);
+        assert_eq!(published.published_since(since, 9), [third.clone(), second]);
+        assert_eq!(published.published_since(since, 1), [third]);
     }
 
     #[test]

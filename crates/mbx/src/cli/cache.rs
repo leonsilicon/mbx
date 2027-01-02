@@ -56,6 +56,13 @@ pub(super) enum CacheCommands {
     /// authentication and no encryption, so listen on a private address only. It
     /// runs until it is stopped.
     Serve(ServeArgs),
+    /// Download what the remote cache got lately, without building anything.
+    ///
+    /// For a machine that waits for another one to compile the same code: run it
+    /// until the other one is done, and the build that follows finds the results
+    /// in its own store. It takes only what this machine has built before in an
+    /// earlier state. The remote has to be another machine's `mbx cache serve`.
+    FetchRecent(FetchRecentArgs),
     /// Remove a workspace's managed target, learned incremental state, and cache claims.
     ///
     /// Provide exactly one of `<WORKSPACE>` or `--interactive`. mbx keeps a
@@ -130,6 +137,13 @@ pub(super) struct ServeArgs {
 }
 
 #[derive(usage_rs::Args)]
+pub(super) struct FetchRecentArgs {
+    /// How far back to look.
+    #[usage(long, value_name = "SECONDS")]
+    seconds: u64,
+}
+
+#[derive(usage_rs::Args)]
 pub(super) struct ImportArgs {
     /// Tar archive or directory to import.
     archive: PathBuf,
@@ -194,6 +208,7 @@ pub(super) fn run(config: &Config, command: CacheCommands) -> Result<ExitCode> {
                 .block_on(crate::cache_server::serve(config.store_dir(), address))
                 .map(|()| ExitCode::SUCCESS)
         }
+        CacheCommands::FetchRecent(args) => super::prefetch::run_recent(config, args.seconds),
         CacheCommands::Remove(args) => {
             if args.interactive {
                 cache_remove_interactive(config)

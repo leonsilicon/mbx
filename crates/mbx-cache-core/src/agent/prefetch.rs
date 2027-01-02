@@ -263,10 +263,54 @@ impl CacheAgent {
         {
             return;
         }
+        self.prefetch_selected(select_prefetch_actions(predictions))
+            .await;
+    }
+
+    /// Download what the remote got in the last `seconds`, of the units that
+    /// this store already knows.
+    ///
+    /// For a machine that waits while another compiles the same code. What the
+    /// other one compiles for itself has invocations that no build here had, and
+    /// stays there. Only the results are stored: a build still asks for each
+    /// prediction, and checks it like any other.
+    ///
+    /// Returns whether the remote says what it got.
+    pub async fn prefetch_recent(&self, seconds: u64) -> Result<bool> {
+        let Some(remote) = self.remote.as_ref().filter(|_| self.remote_mode.reads()) else {
+            return Ok(false);
+        };
+        let Some(recent) = remote.get_recent_actions(seconds).await? else {
+            return Ok(false);
+        };
+        let mut actions = BTreeMap::new();
+        for (index, found) in recent.actions.into_iter().enumerate() {
+            if self.action_is_staged(&found.action) {
+                continue;
+            }
+            if self.published_prediction(&found.invocation).await.is_some()
+                || self.borrowed_prediction(&found.invocation).await.is_some()
+            {
+                actions.insert(
+                    found.action,
+                    PrefetchCandidate {
+                        adapter: found.adapter,
+                        // The oldest first, which the others depend on.
+                        priority: index as u64,
+                    },
+                );
+            }
+        }
+        if !actions.is_empty() {
+            self.prefetch_selected(actions).await;
+        }
+        Ok(true)
+    }
+
+    async fn prefetch_selected(&self, actions: BTreeMap<CacheDigest, PrefetchCandidate>) {
         self.stats.prefetch_runs.fetch_add(1, Ordering::Relaxed);
         // Runs for different prefetch groups overlap; count that time once.
         let _timer = self.stats.prefetch_duration.start();
-        let actions = select_prefetch_actions(predictions);
         // One request per predicted action is the bulk of a prefetch's latency on
         // a large workspace, so ask for them together where the server allows it.
         match self.prefetch_action_batches(&actions).await {

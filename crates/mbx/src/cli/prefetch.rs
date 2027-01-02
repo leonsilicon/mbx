@@ -51,6 +51,32 @@ pub(super) fn run(
     Ok(ExitCode::SUCCESS)
 }
 
+/// `mbx cache fetch-recent`.
+pub(super) fn run_recent(config: &Config, seconds: u64) -> Result<ExitCode> {
+    validate_prefetch_config(config)?;
+    crate::storage::check_cache(config)?;
+    let session_dir = crate::util::private_temp_dir("mbx-prefetch-")?;
+    let (answered, stats) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let session = CacheSession::start(session_dir.path(), config).await?;
+            let answered = session.prefetch_recent(seconds).await;
+            let stats = session.finish().await?;
+            eyre::Ok((answered?, stats))
+        })?;
+    if !answered {
+        eyre::bail!("the remote cache doesn't say what it got lately");
+    }
+    println!(
+        "fetched {} results; {} downloaded and {} stored locally",
+        stats.prefetched_actions,
+        ByteSize::b(stats.downloaded_bytes).display().iec(),
+        ByteSize::b(stats.stored_bytes).display().iec()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(super) fn validate_prefetch_config(config: &Config) -> Result<()> {
     if config.remote.url.is_none() {
         eyre::bail!("remote prefetch requires remote.url or MBX_REMOTE_URL");

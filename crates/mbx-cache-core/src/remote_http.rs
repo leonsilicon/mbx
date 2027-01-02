@@ -14,12 +14,12 @@ use crate::{
     BLOB_PACK_HEADER_BYTES, BLOB_PACK_MAGIC, BLOB_PACK_MEDIA_TYPE, BLOB_PACK_RECEIPT_MEDIA_TYPE,
     BLOB_PACK_TIMEOUT_BYTES_PER_UNIT, BLOB_PACK_TIMEOUT_ITEMS_PER_UNIT, BlobPackReceipt,
     BlobSource, BlobUpload, CacheDigest, Capabilities, DIGEST_LIST_MEDIA_TYPE, DigestAlgorithm,
-    MAX_ACTION_BATCH_ITEMS, MAX_ACTION_RESULT_BYTES, MAX_REMOTE_BLOB_BYTES, MAX_REMOTE_JSON_BYTES,
-    MAX_STAGED_BLOB_PACK_BYTES, MAX_STAGED_BLOB_PACK_ITEMS, ManifestPutOutcome, NAMESPACE_HEADER,
-    PACK_STREAM_CHUNK_BYTES, PROTOCOL_HEADER, PROTOCOL_VERSION, RemoteActionManifest,
-    RemoteActionResult, RemoteBlobAbsent, RemoteBlobPack, RemoteCacheConfig,
-    TASK_ACTION_MANIFEST_MEDIA_TYPE, parse_strong_etag, quoted_etag, read_bounded_json,
-    read_json_idle, read_json_within, retry_async,
+    MAX_ACTION_BATCH_ITEMS, MAX_ACTION_RESULT_BYTES, MAX_RECENT_ACTIONS, MAX_REMOTE_BLOB_BYTES,
+    MAX_REMOTE_JSON_BYTES, MAX_STAGED_BLOB_PACK_BYTES, MAX_STAGED_BLOB_PACK_ITEMS,
+    ManifestPutOutcome, NAMESPACE_HEADER, PACK_STREAM_CHUNK_BYTES, PROTOCOL_HEADER,
+    PROTOCOL_VERSION, RecentActions, RemoteActionManifest, RemoteActionResult, RemoteBlobAbsent,
+    RemoteBlobPack, RemoteCacheConfig, TASK_ACTION_MANIFEST_MEDIA_TYPE, parse_strong_etag,
+    quoted_etag, read_bounded_json, read_json_idle, read_json_within, retry_async,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use eyre::{Result, bail, eyre};
@@ -429,6 +429,12 @@ impl HttpRemoteCache {
         Ok(self.base_url.join(&format!(
             "v{PROTOCOL_VERSION}/action-predictions/{}/{}/{}",
             invocation.algorithm, invocation.hash, invocation.size
+        ))?)
+    }
+
+    fn recent_actions_endpoint(&self, seconds: u64) -> Result<Url> {
+        Ok(self.base_url.join(&format!(
+            "v{PROTOCOL_VERSION}/recent-actions?seconds={seconds}"
         ))?)
     }
 
@@ -850,6 +856,34 @@ impl HttpRemoteCache {
                 bail!("remote cache returned a prediction for another invocation");
             }
             Ok(Some(prediction))
+        })
+        .await
+    }
+
+    pub(crate) async fn get_recent_actions(&self, seconds: u64) -> Result<Option<RecentActions>> {
+        let url = self.recent_actions_endpoint(seconds)?;
+        retry_async("GET", &url, self.retries, || async {
+            let request = self
+                .request(reqwest::Method::GET, url.clone(), "application/json")
+                .await?;
+            let response = self.send(request).await?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            let bytes = read_bounded_json(
+                error_for_status_with_body(response).await?,
+                "recent actions",
+            )
+            .await?;
+            let recent: RecentActions = serde_json::from_slice(&bytes)?;
+            if recent.actions.len() > MAX_RECENT_ACTIONS {
+                bail!("remote cache named too many recent actions");
+            }
+            for action in &recent.actions {
+                action.invocation.validate()?;
+                action.action.validate()?;
+            }
+            Ok(Some(recent))
         })
         .await
     }

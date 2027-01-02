@@ -1015,6 +1015,12 @@ impl CacheSession {
         Ok(())
     }
 
+    /// Download what the remote got in the last `seconds` for units that were
+    /// built here before. Returns whether the remote says what it got.
+    pub async fn prefetch_recent(&self, seconds: u64) -> Result<bool> {
+        self.agent.prefetch_recent(seconds).await
+    }
+
     /// Let a lockfile nobody has built yet inherit the predictions recorded
     /// for the lockfiles before it, found through the file's Git history.
     fn offer_earlier_lockfiles(&self, identity: &str, workspace_root: &Path) {

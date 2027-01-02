@@ -78,6 +78,7 @@ these resources:
 | action result | `GET`/`PUT /v1/action-results/{algorithm}/{hash}/{size}` | `application/vnd.mbx.cache-action-result.v1+json` |
 | action manifest | `GET`/`PUT /v1/action-manifests/{algorithm}/{hash}/{size}` | `application/vnd.mbx.cache-task-action-manifest.v1+json` |
 | action prediction | `GET /v1/action-predictions/{algorithm}/{hash}/{size}` | `application/vnd.mbx.action-prediction.v1+json` |
+| recent actions | `GET /v1/recent-actions?seconds={age}` | `application/json` |
 | action result batch | `POST /v1/action-results:batch` | `application/vnd.mbx.cache-action-result-batch.v1+json` |
 | action promise | `POST`/`PUT /v1/action-promises/{algorithm}/{hash}/{size}` | `application/vnd.mbx.cache-action-promise.v1+json` |
 | blob | `GET`/`PUT /v1/blobs/{algorithm}/{hash}/{size}` | media type requested by the caller |

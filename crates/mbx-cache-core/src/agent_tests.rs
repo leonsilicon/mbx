@@ -2285,6 +2285,21 @@ async fn predictions_are_only_published_and_found_by_tasks_that_share_them() {
 }
 
 #[tokio::test]
+async fn a_remote_that_does_not_say_what_it_got_lately_is_no_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let asked = server
+        .mock("GET", "/v1/recent-actions?seconds=60")
+        .with_status(404)
+        .create_async()
+        .await;
+    let cache = directory.path().join("cache");
+    let agent = remote_agent(&server, cache, RemoteCacheMode::ReadOnly);
+    assert!(!agent.prefetch_recent(60).await.unwrap());
+    asked.assert_async().await;
+}
+
+#[tokio::test]
 async fn a_remote_answers_what_no_local_build_predicted_and_is_not_prefetched_from() {
     let directory = tempfile::tempdir().unwrap();
     let cache = directory.path().join("cache");

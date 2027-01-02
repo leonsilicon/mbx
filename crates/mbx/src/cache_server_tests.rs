@@ -192,6 +192,61 @@ async fn a_client_reads_the_prediction_of_one_unit() {
     assert_eq!(read().await, Some(prediction.clone()));
 }
 
+/// The results that a store has for `names`, published as by a build.
+fn published(store: &Path, names: &[&str]) -> Vec<RemoteActionResult> {
+    names
+        .iter()
+        .map(|name| {
+            let result = stored_result(store, name, name.as_bytes());
+            let prediction = ActionPrediction {
+                invocation: CacheDigest::blake3(format!("unit {name}").as_bytes()),
+                action: result.action.clone(),
+                adapter: "cc".into(),
+                payload: "{}".into(),
+            };
+            let path =
+                mbx_cache_core::published_prediction_path(store, &prediction.invocation).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, serde_json::to_vec(&prediction).unwrap()).unwrap();
+            result
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_machine_fetches_what_is_new_of_the_units_it_knows() {
+    let served = served().await;
+    let results = published(served.store.path(), &["shared", "only there"]);
+    let here = tempfile::tempdir().unwrap();
+    let mut config = crate::cli::cargo_tests::managed_target_config(here.path());
+    config.remote.url = Some(format!("http://{}", served.address).parse().unwrap());
+    config.remote.namespace = Some("test".into());
+    config.remote.mode = mbx_cache_core::RemoteCacheMode::ReadOnly;
+    // An earlier state of one of the units was built here.
+    let earlier = published(&config.store_dir(), &["shared"]).remove(0);
+    let actions = LocalActionCache::new(config.store_dir());
+    std::fs::remove_file(actions.path_for(&earlier.action).unwrap()).unwrap();
+
+    let session_dir = tempfile::tempdir().unwrap();
+    let session = crate::session::CacheSession::start(session_dir.path(), &config)
+        .await
+        .unwrap();
+    assert!(session.prefetch_recent(600).await.unwrap());
+    assert_eq!(
+        actions.find(&results[0].action).unwrap().as_ref(),
+        Some(&results[0])
+    );
+    assert_eq!(actions.find(&results[1].action).unwrap(), None);
+    // What is here already isn't fetched again.
+    assert!(session.prefetch_recent(600).await.unwrap());
+    let stats = session.finish().await.unwrap();
+    assert_eq!(stats.prefetched_actions, 1);
+
+    // Nothing is newer than the future.
+    let recent = served.client.get_recent_actions(0).await.unwrap().unwrap();
+    assert_eq!(recent.actions, []);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_can_be_written_or_read_outside_the_store() {
     let served = served().await;

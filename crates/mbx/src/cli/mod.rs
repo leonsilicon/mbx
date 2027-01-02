@@ -492,7 +492,7 @@ mod adopt_tests;
 #[cfg(test)]
 mod cache_tests;
 #[cfg(test)]
-mod cargo_tests;
+pub(crate) mod cargo_tests;
 #[cfg(test)]
 mod dispatch_tests;
 #[cfg(test)]
