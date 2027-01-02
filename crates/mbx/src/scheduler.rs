@@ -2700,6 +2700,23 @@ pub(crate) fn pool() -> Option<&'static Pool> {
     POOL.get_or_init(resolve_pool).as_ref()
 }
 
+/// Whether any process holds capacity of the pool in `cache_dir`: a compile, a
+/// link, a test or a reservation. A pool that cannot be read counts as idle.
+pub(crate) fn is_building(cache_dir: &Path) -> bool {
+    let scheduler = cache_dir.join(SCHEDULER_DIR);
+    let leases = scheduler.join(LEASES_DIR);
+    // Made by the first admission; until then nobody holds anything.
+    if !leases.is_dir() {
+        return false;
+    }
+    let scan = || -> Result<bool> {
+        let mut registrar = fslock::LockFile::open(&scheduler.join(POOL_LOCK))?;
+        registrar.lock()?;
+        Ok(!scan_leases(&leases)?.is_empty())
+    };
+    scan().unwrap_or(false)
+}
+
 /// Construct the pool used by `mbx reserve`.
 ///
 /// Reservations are explicit user requests, unlike compiler shims where a

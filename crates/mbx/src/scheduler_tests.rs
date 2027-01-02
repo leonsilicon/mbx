@@ -123,6 +123,19 @@ fn capacity_is_enforced_and_released() {
 }
 
 #[test]
+fn a_pool_is_building_while_somebody_holds_a_lease() {
+    let cache = tempfile::tempdir().unwrap();
+    assert!(!is_building(cache.path()), "no pool yet");
+
+    let pool = pool_at(&cache.path().join(SCHEDULER_DIR), 2, 0);
+    let permit = pool.try_admit(1, None).unwrap().expect("permit");
+    assert!(is_building(cache.path()));
+
+    drop(permit);
+    assert!(!is_building(cache.path()));
+}
+
+#[test]
 fn leases_never_collide_with_a_name_already_taken() {
     // This test's own counter: the process-wide one is advanced by every test
     // running in parallel, which could hand the stand-in's name to a lease

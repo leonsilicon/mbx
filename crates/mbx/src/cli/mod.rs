@@ -361,7 +361,8 @@ pub fn run() -> Result<ExitCode> {
             {
                 eyre::bail!("--automatic runs the configured sweep and takes no other option");
             }
-            crate::detached::yield_disk();
+            let cache = config.cache_dir.clone();
+            crate::detached::yield_disk_while(move || crate::scheduler::is_building(&cache));
             gc::run_automatic(&config, &settings.retention).map(|()| ExitCode::SUCCESS)
         }
         Commands::Gc(args) => gc::run(

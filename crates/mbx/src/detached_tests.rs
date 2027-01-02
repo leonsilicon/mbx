@@ -124,3 +124,31 @@ fn a_working_directory_loses_its_verbatim_prefix_only_when_it_names_the_same_pla
         assert_eq!(plain(kept), kept);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_disk_is_yielded_only_while_something_is_built() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    unsafe extern "C" {
+        fn getiopolicy_np(kind: libc::c_int, scope: libc::c_int) -> libc::c_int;
+    }
+    // SAFETY: the call takes two integers and only reads.
+    let policy = || unsafe { getiopolicy_np(super::IOPOL_TYPE_DISK, super::IOPOL_SCOPE_PROCESS) };
+    let reaches = |expected: libc::c_int| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while policy() != expected {
+            assert!(Instant::now() < deadline, "the policy stays {}", policy());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    let ordinary = policy();
+    let busy = Arc::new(AtomicBool::new(true));
+    let seen = Arc::clone(&busy);
+    super::yield_disk_while(move || seen.load(Ordering::Relaxed));
+    reaches(4);
+    busy.store(false, Ordering::Relaxed);
+    reaches(ordinary);
+}

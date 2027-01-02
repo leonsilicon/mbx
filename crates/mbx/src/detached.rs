@@ -7,19 +7,43 @@
 
 use std::fs::File;
 use std::process::Command;
+use std::time::Duration;
 
-/// Let the disk work of other processes go before this one's, for the rest of
-/// its life.
+/// How often a sweep looks whether builds run beside it.
+const TURN: Duration = Duration::from_secs(1);
+
+/// Let the disk work of other processes go before this one's whenever `busy`,
+/// for the rest of its life.
 ///
 /// A sweep reads millions of small files. On a slow disk the builds beside it
-/// waited for those, and a processor priority does not change that. Only macOS
-/// has such a policy for a process that asks for no privileges. Utility and not
-/// throttled: a disk that is never idle would otherwise never be swept.
+/// waited for those, and a processor priority does not change that. But macOS
+/// holds such a process back even while nobody else wants the disk: to 15
+/// files a second where 250 to 500 were possible, with which a sweep would
+/// take days. So it gives way only while something is built.
+pub(crate) fn yield_disk_while(busy: impl Fn() -> bool + Send + 'static) {
+    // Without the thread the sweep keeps the ordinary policy.
+    let _ = std::thread::Builder::new()
+        .name("disk-turns".into())
+        .spawn(move || {
+            let mut yielding = false;
+            loop {
+                let now = busy();
+                if now != yielding {
+                    yielding = now;
+                    yield_disk(now);
+                }
+                std::thread::sleep(TURN);
+            }
+        });
+}
+
+/// Only macOS has such a policy for a process that asks for no privileges.
+/// Utility and not throttled: a disk that is never idle would otherwise never
+/// be swept.
 #[cfg(target_os = "macos")]
-pub(crate) fn yield_disk() {
+fn yield_disk(yielding: bool) {
     // From <sys/resource.h>, which the libc crate does not cover here.
-    const IOPOL_TYPE_DISK: libc::c_int = 0;
-    const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
+    const IOPOL_DEFAULT: libc::c_int = 0;
     const IOPOL_UTILITY: libc::c_int = 4;
     unsafe extern "C" {
         fn setiopolicy_np(
@@ -28,17 +52,27 @@ pub(crate) fn yield_disk() {
             policy: libc::c_int,
         ) -> libc::c_int;
     }
+    let policy = if yielding {
+        IOPOL_UTILITY
+    } else {
+        IOPOL_DEFAULT
+    };
     // SAFETY: the call takes three integers and changes only this process.
-    if unsafe { setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY) } != 0 {
+    if unsafe { setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, policy) } != 0 {
         log::debug!(
-            "the disk policy could not be lowered: {}",
+            "the disk policy could not be changed: {}",
             std::io::Error::last_os_error()
         );
     }
 }
 
+#[cfg(target_os = "macos")]
+const IOPOL_TYPE_DISK: libc::c_int = 0;
+#[cfg(target_os = "macos")]
+const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
+
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn yield_disk() {}
+fn yield_disk(_yielding: bool) {}
 
 /// Start `command` in the background with `stderr`, or nothing, as its error
 /// output. Its other standard streams are empty.
