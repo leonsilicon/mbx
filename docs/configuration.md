@@ -110,6 +110,8 @@ and all keys stay as they are.
 - With the flag, exact keys name every crate that is loaded, not only the direct
   dependencies, because the metadata of a restored crate no longer shows what
   changed below it.
+- A result restored by its interface key is then also stored under the exact key that
+  the crate has now, so that other machines which share the store restore the same one.
 - What earlier compilations read is kept for 14 days in this machine's store. It is
   not sent to a [remote cache](/remote-cache).
 - A crate compiled with [private incremental state](/incremental) is not stored,

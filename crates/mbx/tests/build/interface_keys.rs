@@ -428,6 +428,37 @@ fn a_dependent_is_restored_when_nothing_it_read_has_changed() {
     assert_eq!(count(&stats, "interface_hits"), 0, "{stats}");
 }
 
+/// Metadata carries a hash of all that was below it. Where each of two stores
+/// restored another earlier result for the same crates, whatever is above them
+/// had another exact key on each, and a program has no other.
+#[test]
+fn a_result_restored_by_its_interface_key_is_then_found_by_the_exact_one() {
+    let workspace = base_and_above();
+    let original = std::fs::read(workspace.artifact("above", "rmeta")).unwrap();
+    workspace.write("base", &edited("first"));
+    let (compiled, stats, stderr) = workspace.build(RESTORE);
+    assert_eq!(compiled, ["base"], "{stats}\n{stderr}");
+
+    // Another checkout asks for no interface key, and gets the same bytes.
+    let other = Workspace::sharing(
+        workspace.store.clone(),
+        &[("base", &[]), ("above", &["base"])],
+    );
+    other.write("base", &edited("first"));
+    other.write("above", ABOVE);
+    let (compiled, stats, stderr) = other.build(&[]);
+    assert!(compiled.is_empty(), "{compiled:?}\n{stats}\n{stderr}");
+    assert_eq!(count(&stats, "interface_hits"), 0, "{stats}");
+    assert_eq!(
+        std::fs::read(other.artifact("above", "rmeta")).unwrap(),
+        original
+    );
+
+    // An edit that it does read is compiled as ever.
+    other.write("base", &edited("first").replace("one", "changed"));
+    assert_eq!(other.build(RESTORE).0, ["above", "base"]);
+}
+
 fn mbx_explain(workspace: &Workspace) -> String {
     let output = mbx_command()
         .current_dir(workspace.root())

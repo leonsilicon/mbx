@@ -64,7 +64,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     let relative = if preprocessing {
         None
     } else {
-        with_relative_lto_source(arguments, identity.family, parsed.source(), &working_dir)
+        with_relative_lto_files(arguments, identity.family, parsed.source(), &working_dir)
     };
     let arguments = relative.as_deref().unwrap_or(arguments);
     let portable = if preprocessing {
@@ -699,8 +699,9 @@ fn shared_workspace_root(family: CcCompilerFamily) -> Vec<String> {
         .collect()
 }
 
-/// Name the source of a link-time-optimized compilation relative to the
-/// working directory, if it is below that.
+/// Name the source of a link-time-optimized compilation, and the files that
+/// `-include` and `-imacros` put before it, relative to the working directory
+/// where they are below that.
 ///
 /// Such an object is LLVM bitcode, whose `source_filename` is the source as the
 /// command line spells it. No prefix map reaches it, so two machines with other
@@ -708,7 +709,11 @@ fn shared_workspace_root(family: CcCompilerFamily) -> Vec<String> {
 /// has the object among its inputs was compiled on both. A build script passes
 /// absolute sources and runs in its package, so what is left is the path within
 /// the package. `__FILE__` of the source itself becomes that path too.
-fn with_relative_lto_source(
+///
+/// Clang writes `-include` into a buffer that it reads before the source, and
+/// inline assembly keeps its position counted from the start of that. With
+/// absolute paths, each home directory's length made another object.
+fn with_relative_lto_files(
     arguments: &[OsString],
     family: CcCompilerFamily,
     source: &Path,
@@ -731,27 +736,52 @@ fn with_relative_lto_source(
     if !optimizes_at_link {
         return None;
     }
-    let relative = source.strip_prefix(working_dir).ok()?;
-    // Such a name would be read as an option or a response file.
-    if relative.as_os_str().is_empty()
-        || relative
-            .to_str()
-            .is_none_or(|name| name.starts_with(['-', '@']))
+    let relative = |path: &Path| {
+        let name = path.strip_prefix(working_dir).ok()?.to_str()?;
+        // Such a name would be read as an option or a response file.
+        (!name.is_empty() && !name.starts_with(['-', '@'])).then(|| name.to_owned())
+    };
+    let mut rewritten = arguments.to_vec();
+    let mut sources = Vec::new();
+    let mut changed = false;
+    let mut index = 0;
+    while let Some(argument) = arguments.get(index) {
+        let flag = ["-include", "-imacros"]
+            .into_iter()
+            .find(|flag| argument.to_str().is_some_and(|text| text.starts_with(flag)));
+        if let Some(flag) = flag {
+            let text = argument.to_str().unwrap_or_default();
+            // Another option that starts alike, such as `-include-pch`, leaves
+            // no absolute path.
+            let joined = &text[flag.len()..];
+            if !joined.is_empty() {
+                if let Some(name) = relative(Path::new(joined)) {
+                    rewritten[index] = format!("{flag}{name}").into();
+                    changed = true;
+                }
+            } else {
+                index += 1;
+                if let Some(name) = arguments
+                    .get(index)
+                    .and_then(|path| relative(path.as_ref()))
+                {
+                    rewritten[index] = name.into();
+                    changed = true;
+                }
+            }
+        } else if Path::new(argument) == source {
+            sources.push(index);
+        }
+        index += 1;
+    }
+    // Named twice, one of them is the value of an option.
+    if let [index] = sources[..]
+        && let Some(name) = relative(source)
     {
-        return None;
+        rewritten[index] = name.into();
+        changed = true;
     }
-    // The source can also be the value of an option, such as `-include`.
-    let mut named = arguments
-        .iter()
-        .enumerate()
-        .filter(|(_, argument)| Path::new(argument) == source);
-    let (index, _) = named.next()?;
-    if named.next().is_some() {
-        return None;
-    }
-    let mut arguments = arguments.to_vec();
-    arguments[index] = relative.into();
-    Some(arguments)
+    changed.then_some(rewritten)
 }
 
 /// Place the workspace root among the more specific directories.

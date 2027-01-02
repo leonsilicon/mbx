@@ -1916,8 +1916,8 @@ fn lowercase_include_flags_are_not_swallowed_by_the_include_path_prefix() {
         "-isystem=",
         "-iquote=",
         "-idirafter=",
-        "-include=",
-        "-imacros=",
+        "-include-relative=",
+        "-imacros-relative=",
     ] {
         assert!(
             descriptor.contains(flag),

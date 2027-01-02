@@ -769,6 +769,14 @@ fn compile_cached(
                 if learned_enabled && source_is_in_workspace(&compilation) {
                     record_interface_baseline(&compilation, &outputs);
                 }
+                if !private_inputs
+                    && let Err(error) = publish_by_exact_key(&compilation, &outputs, &cached.action)
+                {
+                    session::report_shim_debug(&format!(
+                        "{} is only stored by its interface key: {error:#}",
+                        invocation.crate_name()
+                    ));
+                }
                 record_action_hit_with_metadata(
                     &cached.action,
                     cached.restore,
@@ -4851,6 +4859,67 @@ fn record_interface_baseline(compilation: &Compilation<'_>, outputs: &RustcOutpu
     }
 }
 
+/// Store a result that was restored by its interface key under the exact key
+/// that the crate has now.
+///
+/// Such a result carries a hash of what was below it when it was compiled. Two
+/// machines that share a store each know other earlier compilations, so each
+/// restored another one, and a program above, which has an exact key alone, was
+/// linked on both. With the exact key, whoever asks next gets this one.
+fn publish_by_exact_key(
+    compilation: &Compilation<'_>,
+    outputs: &RustcOutputs,
+    interface: &CacheDigest,
+) -> Result<()> {
+    let (candidates, _) = action_from_current_dep_info(compilation, &outputs.dep_info)?;
+    store_result_as(candidates.publishable(), stored_result(interface)?)
+}
+
+/// The result that the store has under this key.
+fn stored_result(action: &CacheDigest) -> Result<RemoteActionResult> {
+    let responses = session::request_agent(&[AgentRequest::FindActionResult {
+        action: action.clone(),
+    }])?;
+    let Some(AgentResponse::ActionResult {
+        result: Some(stored),
+    }) = responses.into_iter().next()
+    else {
+        bail!("its result is not in the store");
+    };
+    Ok(stored)
+}
+
+/// Store a result that the store already has under this key too.
+fn store_result_as(action: &RustcAction, stored: RemoteActionResult) -> Result<()> {
+    let staging = staging_directory()?;
+    let (digest, source) = staged_bytes(staging.path(), "action.json", &action.bytes)?;
+    let responses = session::request_agent(&[
+        AgentRequest::StoreBlob {
+            digest,
+            source,
+            link: false,
+        },
+        AgentRequest::StoreActionResult {
+            result: RemoteActionResult {
+                action: action.digest.clone(),
+                ..stored
+            },
+        },
+    ])?;
+    for response in responses {
+        match response {
+            AgentResponse::Stored { .. } | AgentResponse::ActionStored { .. } => {}
+            // Compiled from other bytes that say the same, the results can
+            // differ in the hash of those bytes. Either will do.
+            AgentResponse::Error { message }
+                if message == mbx_cache_core::ACTION_CONFLICT_MESSAGE => {}
+            AgentResponse::Error { message } => bail!(message),
+            _ => bail!("cache agent returned an unexpected publish response"),
+        }
+    }
+    Ok(())
+}
+
 /// Store the result of `exact` under its interface key as well, and what this
 /// compilation read, so that a later one can compute that key.
 ///
@@ -4902,15 +4971,7 @@ fn publish_by_interface(
     let (action, _) =
         interface_action(compilation, &witness, compilation.incremental_state.clone())?;
 
-    let responses = session::request_agent(&[AgentRequest::FindActionResult {
-        action: exact.clone(),
-    }])?;
-    let Some(AgentResponse::ActionResult {
-        result: Some(stored),
-    }) = responses.into_iter().next()
-    else {
-        bail!("its result is not in the store");
-    };
+    let stored = stored_result(exact)?;
     let root = stored
         .output_root
         .clone()
@@ -4933,32 +4994,7 @@ fn publish_by_interface(
         bail!("the stored result read something else");
     }
 
-    let staging = staging_directory()?;
-    let (digest, source) = staged_bytes(staging.path(), "action.json", &action.bytes)?;
-    let responses = session::request_agent(&[
-        AgentRequest::StoreBlob {
-            digest,
-            source,
-            link: false,
-        },
-        AgentRequest::StoreActionResult {
-            result: RemoteActionResult {
-                action: action.digest,
-                ..stored
-            },
-        },
-    ])?;
-    for response in responses {
-        match response {
-            AgentResponse::Stored { .. } | AgentResponse::ActionStored { .. } => {}
-            // Compiled from other bytes that say the same, the results can
-            // differ in the hash of those bytes. Either will do.
-            AgentResponse::Error { message }
-                if message == mbx_cache_core::ACTION_CONFLICT_MESSAGE => {}
-            AgentResponse::Error { message } => bail!(message),
-            _ => bail!("cache agent returned an unexpected publish response"),
-        }
-    }
+    store_result_as(&action, stored)?;
     mbx_cache_core::record_interface_witness(
         &session::store_dir()?,
         &compilation.invocation_digest()?,

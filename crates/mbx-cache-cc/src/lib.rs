@@ -2078,6 +2078,13 @@ impl<'a> ActionBuilder<'a> {
     fn normalize_argument(&self, argument: &Argument) -> Result<String, CcBypassReason> {
         match argument {
             Argument::Plain(value) => Ok(value.clone()),
+            // Bitcode counts positions from before this path, so its spelling
+            // shows in the object.
+            Argument::Path { flag, path }
+                if path.is_relative() && matches!(flag.as_str(), "-include" | "-imacros") =>
+            {
+                Ok(format!("{flag}-relative={}", self.normalize_path(path)?))
+            }
             Argument::Path { flag, path } => Ok(format!("{flag}={}", self.normalize_path(path)?)),
             Argument::PrefixMap { flag, from, to } => {
                 Ok(format!("{flag}={}={to}", self.normalize_path(from)?))
