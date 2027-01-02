@@ -2849,6 +2849,34 @@ fn evicts_objects_no_live_checkout_needs_before_older_rooted_ones() {
 }
 
 #[test]
+fn what_a_running_build_has_just_stored_outlasts_what_checkouts_claim() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let live = directory.path().join("live");
+    std::fs::create_dir_all(&live).unwrap();
+
+    let claimed = store_object(&store, b"0123456789");
+    let result = store_result(&store, "claimed action", std::slice::from_ref(&claimed));
+    record_build(&store, &"a".repeat(64), &live, &[result]);
+    // No build has ended that claims this one.
+    let fresh = store_object(&store, b"abcdefghij");
+    let running = store_result(&store, "running action", std::slice::from_ref(&fresh));
+    age(&store, &claimed, Duration::from_secs(2 * 60 * 60));
+
+    gc(&store, stats(&store).unwrap().total_bytes() - 10).unwrap();
+
+    let cas = LocalCas::new(&store);
+    assert!(cas.find(&claimed).unwrap().is_none());
+    assert!(cas.find(&fresh).unwrap().is_some());
+    assert!(
+        mbx_cache_core::LocalActionCache::new(&store)
+            .find(&running)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
 fn evicts_rooted_objects_the_latest_build_did_not_use_before_ones_it_did() {
     // Two checkouts of one lockfile share a manifest identity. The earlier
     // one built with other flags and is gone; the latest one is live, and

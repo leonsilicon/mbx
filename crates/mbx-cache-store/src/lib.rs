@@ -2858,7 +2858,8 @@ fn collect(
             PendingExports::KeepRecent { now } => grouped_receipt_actions_by_age(store, now)?,
         };
         older.retain(|action| !recent.contains(action));
-        rooted.extend(rooted_action_objects(store, older));
+        let exported = rooted_action_objects(store, older);
+        rooted.extend(exported.iter().cloned());
         // Rooting only ranks an object last, and a sweep that has to free
         // more than everything else holds would still take it. The closures
         // a group recorded recently are not candidates at all.
@@ -2899,8 +2900,17 @@ fn collect(
         // from an archive all leave the time where it was. A store with no
         // records at all roots nothing and this is exactly the LRU it was
         // before.
+        //
+        // What was stored or used lately goes after all of that. A build claims
+        // its results when it ends, so those of one that still runs, or of one
+        // that failed, are unrooted however new they are, and another machine
+        // may be about to ask for them. What a grouped export still needs was
+        // promised to it, so that ranks with them.
+        let recently = SystemTime::now().checked_sub(RECENT_USE);
         objects.sort_by_cached_key(|entry| {
             (
+                recently.is_some_and(|recently| entry.used >= recently)
+                    || exported.contains(&entry.path),
                 rooted.contains(&entry.path),
                 latest.contains(&entry.path),
                 entry.used,
@@ -4215,6 +4225,10 @@ fn remove(path: &Path) -> Result<Removal> {
         Err(error) => Err(error).wrap_err_with(|| format!("failed to evict {}", path.display())),
     }
 }
+
+/// How long an object outlasts older ones when the store has to shrink, whether
+/// a checkout claims it or not.
+const RECENT_USE: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ObjectEvictions {

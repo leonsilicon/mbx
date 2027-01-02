@@ -441,7 +441,9 @@ that also read your own sources, and C or C++ files compiled from outside the
 registry keep their protection. A checkout whose `Cargo.lock` mbx cannot read
 keeps everything its builds recorded. A live checkout's other
 compilations go only when that is not enough to bring the store within its
-budget or relieve a short cache disk, and losing one costs a recompile.
+budget or relieve a short cache disk, and losing one costs a recompile. What was
+stored or used within the last hour goes last of all, whether a checkout claims it
+or not: a build claims its compilations only when it ends.
 
 This changes only the order. Nothing is removed while the store fits its
 budget, and switching back to an earlier lockfile still restores whatever has
@@ -812,7 +814,8 @@ is always bounded. To stop creating managed targets, see
 
 Object eviction prefers abandoned checkout data, then data that live checkouts
 built before, and keeps longest the objects the most recent build of each live
-checkout used. That last class comes from the build's own record of what it
+checkout used. Whatever was stored or used within the last hour outlasts all of
+these. The class of the most recent builds comes from the build's own record of what it
 compiled or restored, which lives in the cache directory. It holds after the
 whole cache directory is saved and restored as an archive, but not after
 `mbx cache export` and `mbx cache import`: an exported bundle does not carry
